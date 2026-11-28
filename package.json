@@ -1,6 +1,6 @@
 {
   "name": "homebridge-unifi-protect",
-  "version": "8.4.0",
+  "version": "8.5.0",
   "displayName": "UniFi Protect",
   "description": "Homebridge UniFi Protect plugin providing complete HomeKit integration for the entire UniFi Protect ecosystem with full support for most features including HomeKit Secure Video, multiple controllers, blazing fast performance, and much more.",
   "author": {
@@ -84,12 +84,13 @@
   },
   "main": "dist/index.js",
   "dependencies": {
-    "@homebridge/plugin-ui-utils": "2.3.0",
+    "@homebridge/plugin-ui-utils": "2.3.1",
     "ffmpeg-for-homebridge": "2.2.2",
-    "homebridge-plugin-utils": "2.9.0",
-    "unifi-protect": "5.6.0"
+    "homebridge-plugin-utils": "2.9.1",
+    "unifi-protect": "5.7.1"
   },
   "devDependencies": {
+    "@homebridge/hap-nodejs": "2.4.0-beta.2",
     "@stylistic/eslint-plugin": "6.0.1",
     "@types/node": "26.6.11",
     "eslint": "9.39.2",

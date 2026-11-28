@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## 8.5.0 (2026-11-28)
+  * New feature: native HomeKit streaming and recording. Apple modernized HomeKit's camera support in iOS 27, and HBUP now takes full advantage of it...HomeKit gets each camera's own HEVC video exactly as the camera sends it, for live views and HomeKit Secure Video recordings alike, and the picture is noticeably better for it. It's a massive performance improvement, too. HBUP no longer transcodes through FFmpeg for these cameras, which takes almost all of the streaming and recording load off your Homebridge server. There's nothing to set up...on Homebridge 2.6.0-beta.1 or later, a camera that uses HEVC in Protect and has motion detection switches over on its own, the log tells you at startup when your Homebridge supports it, and every other camera keeps working exactly as it does today. Two-way audio, the status light, night vision, and doorbell package cameras all work with it. A camera with video cropping turned on stays on FFmpeg, since native streaming can't crop.
+  * New feature: feature options for native streaming. `Video.Stream.Native` turns it off for a camera, `Video.Stream.Available` chooses which stream qualities HomeKit is offered, `Video.Stream.AlwaysOn` keeps the qualities you choose running so their live views start instantly...most of you won't need it...and `Video.HKSV.Recording.Quality` chooses which quality HomeKit Secure Video records from.
+  * Fix: with video cropping on, snapshots that come from your Protect controller are now cropped even while a camera's video stream is restarting.
+  * Housekeeping.
+
 ## 8.4.0 (2026-11-26)
   * Improvement: livestreams are now far lighter on your Protect controller. HBUP reads each camera's livestream directly from Protect rather than through UniFi OS, and in my testing that takes as much as 90% of the load off the controller. For most of you there's nothing to do. If there's a firewall between Homebridge and your controller, HBUP needs to be able to reach the controller on TCP port 7446...if it can't, it goes back to reading livestreams through UniFi OS, and the log tells you when it does. Your livestreams are still encrypted, just as before. If you've turned on TLS certificate verification, it applies to the connections HBUP makes through UniFi OS. The direct livestream connection is outside that setting...it uses Protect's own built-in certificate rather than the one you installed.
   * Housekeeping.
