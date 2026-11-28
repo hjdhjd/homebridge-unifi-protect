@@ -9,7 +9,7 @@ import { PACKAGE_CAMERA_NAME_SUFFIX, ProtectReservedNames, packageCameraId } fro
 import { PLATFORM_NAME, PLUGIN_NAME, PROTECT_DOORBELL_CHIME_DURATION_DIGITAL } from "../../settings.ts";
 import type { ProtectAccessory, ProtectAccessoryContext, WithoutIdentity } from "../../types.ts";
 import { chimeRingFor, chimeVolumeFor } from "./chime-volume.ts";
-import { mqttTopic, sanitizeName, toStartCase } from "homebridge-plugin-utils";
+import { formatMs, formatSeconds, mqttTopic, sanitizeName, toStartCase } from "homebridge-plugin-utils";
 import type { ProtectCamera } from "./camera.ts";
 import type { ProtectCameraPackage } from "./camera-package.ts";
 import { ProtectDeviceCapability } from "../device-capability.ts";
@@ -252,7 +252,7 @@ export class DoorbellCapability extends ProtectDeviceCapability<ProtectCamera> {
         continue;
       }
 
-      this.log.info("Enabled doorbell message switch%s: %s.", entry.duration ? " (" + (entry.duration / 1000).toString() + " seconds)" : "", entry.text);
+      this.log.info("Enabled doorbell message switch%s: %s.", entry.duration ? " (" + formatMs(entry.duration) + ")" : "", entry.text);
 
       // Acquire the service. Each message cannot exceed 30 characters, but given that HomeKit allows for strings to be up to 64 characters long, this should be fine.
       const { service } = this.acquireService({ name: entry.text, serviceType: this.hap.Service.Switch, subtype: switchIndex });
@@ -527,8 +527,7 @@ export class DoorbellCapability extends ProtectDeviceCapability<ProtectCamera> {
 
     if(switchesEnabled.length) {
 
-      this.log.info("Enabling physical chime switches: %s (digital chime duration: %s ms).", switchesEnabled.join(", "),
-        this.chimeDigitalDuration.toLocaleString("en-US"));
+      this.log.info("Enabling physical chime switches: %s (digital chime duration: %s).", switchesEnabled.join(", "), formatMs(this.chimeDigitalDuration));
     }
 
     return true;
@@ -731,8 +730,7 @@ export class DoorbellCapability extends ProtectDeviceCapability<ProtectCamera> {
 
         outboundPayload = { duration: inboundPayload.duration, text: inboundPayload.message, type: "CUSTOM_MESSAGE" };
         this.log.info("Received MQTT doorbell message%s: %s.",
-          outboundPayload.duration ? " (" + (outboundPayload.duration / 1000).toString() + " seconds)" : "",
-          outboundPayload.text);
+          outboundPayload.duration ? " (" + formatMs(outboundPayload.duration) + ")" : "", outboundPayload.text);
       }
 
       // Send it to the doorbell and we're done.
@@ -928,7 +926,7 @@ export class DoorbellCapability extends ProtectDeviceCapability<ProtectCamera> {
       entry.service.updateCharacteristic(this.hap.Characteristic.On, true);
 
       this.log.info("Doorbell message set%s: %s.",
-        (typeof payload.resetAt === "number") ? " (" + Math.round((payload.resetAt - this.platform.clock.now()) / 1000).toString() + " seconds)" : "", payload.text);
+        (typeof payload.resetAt === "number") ? " (" + formatSeconds(Math.round((payload.resetAt - this.platform.clock.now()) / 1000)) + ")" : "", payload.text);
 
       // Publish to MQTT, if the user has configured it, in the shape the topic's get answers.
       this.publish(mqttTopics.message.topic, this.lcdMessagePayload);

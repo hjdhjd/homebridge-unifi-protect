@@ -72,7 +72,7 @@ describe("harness growth: the NVR double's removal wiring", () => {
       // the redundant schedule deduped, and its text is the resolved-interval pin.
       nvr.removals.schedule({ accessory: accessory, stillGone: () => true });
 
-      assert.deepEqual(delayingLines(logEntries), ["Victim: Delaying device removal for at least 60 seconds."],
+      assert.deepEqual(delayingLines(logEntries), ["Victim: Delaying device removal for at least 1 min."],
         "exactly one delay line across both schedules, carrying the registered sixty-second default");
 
       clock.advance(60000);
@@ -202,7 +202,7 @@ describe("harness growth: the NVR double's removal wiring", () => {
       nvr.restabilizeController();
       nvr.removals.schedule({ accessory: foreign, stillGone: () => true });
 
-      assert.deepEqual(delayingLines(logEntries), ["Other Controller Camera: Delaying device removal for at least 60 seconds."], "the gate armed the removal");
+      assert.deepEqual(delayingLines(logEntries), ["Other Controller Camera: Delaying device removal for at least 1 min."], "the gate armed the removal");
 
       clock.advance(60000);
 
@@ -497,7 +497,7 @@ describe("harness growth: the NVR double's reboot wiring", () => {
       // The package is on its way out: a delayed removal is armed against its accessory, with an hour to run and a predicate that would keep it.
       nvr.removals.schedule({ accessory: packageAccessory, stillGone: () => false });
 
-      assert.deepEqual(delayingLines(logEntries), ["Back Door Package Camera: Delaying device removal for at least 3600 seconds."],
+      assert.deepEqual(delayingLines(logEntries), ["Back Door Package Camera: Delaying device removal for at least 1 hr."],
         "the removal grace is armed and pending");
 
       // Fire a reboot attempt well inside that grace: a long-up controller floors at a minute, far short of the hour the grace still has.

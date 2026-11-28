@@ -28,6 +28,7 @@ import { REBOOT_EXPECTED_RETURN_MS } from "./nvr-policy.ts";
 import { RebootScheduler } from "./nvr-reboot.ts";
 import { TEST_CLOCK_EPOCH } from "./testing.helpers.ts";
 import assert from "node:assert/strict";
+import { formatMs } from "homebridge-plugin-utils";
 import { labeledLines } from "../testing.helpers.ts";
 
 // The default cadence, in milliseconds - what an enabled-without-a-value schedule waits.
@@ -374,8 +375,9 @@ describe("the reboot scheduler: deferring for active recordings", () => {
       await advance(PROTECT_NVR_REBOOT_CHECK_INTERVAL);
 
       assert.equal(recorder.rebootCalls, 1, "the cumulative ceiling elapsed and the reboot went out despite the recording");
-      assert.deepEqual(linesMatching(recorder, "Proceeding"), ["Proceeding with scheduled controller reboot after 15 minutes of deferrals; 1 camera is still " +
-        "recording HKSV events but the deferral limit has been reached."], "the forced case is narrated with the ceiling in minutes and the recording count");
+      assert.deepEqual(linesMatching(recorder, "Proceeding"), ["Proceeding with scheduled controller reboot after " + formatMs(15 * 60 * 1000) +
+        " of deferrals; 1 camera is still recording HKSV events but the deferral limit has been reached."], "the forced case is narrated with the ceiling in " +
+        "minutes and the recording count");
     } finally {
 
       controller.abort();

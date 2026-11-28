@@ -6,8 +6,9 @@ import type { API, CharacteristicValue, Service } from "homebridge";
 import type { AcquireServiceOptions, AcquireServiceResult, HomebridgePluginLogging, LogFeatureArgs, MqttAvailabilityPayload, Nullable, ValidServiceOptions,
   ValidServiceResult } from "homebridge-plugin-utils";
 import type { DeviceCollectionKey, ProtectDeviceConfig, ProtectState } from "unifi-protect";
-import { MQTT_AVAILABILITY_OFFLINE, MQTT_AVAILABILITY_ONLINE, acquireService, getServiceName, mqttGetTopic, mqttSetTopic, mqttTopic, ownedName, presenceChanged,
-  resolveNameOverride, sanitizeName, setAccessoryName, setServiceName, validCharacteristic, validService, watchServiceName } from "homebridge-plugin-utils";
+import { MQTT_AVAILABILITY_OFFLINE, MQTT_AVAILABILITY_ONLINE, acquireService, formatSeconds, getServiceName, mqttGetTopic, mqttSetTopic, mqttTopic, ownedName,
+  presenceChanged, resolveNameOverride, sanitizeName, setAccessoryName, setServiceName, validCharacteristic, validService,
+  watchServiceName } from "homebridge-plugin-utils";
 import { PROTECT_MOTION_DURATION, PROTECT_OCCUPANCY_DURATION} from "../settings.ts";
 import type { ProtectAccessory, ProtectPersistedContextState, ProtectProjectionMap, ProtectServiceNaming, ProtectServiceOptions, WithoutIdentity } from "../types.ts";
 import { describeDevice, describeDeviceModel, deviceDisplayNaming, nonEmptyName } from "./device-descriptor.ts";
@@ -421,12 +422,12 @@ export abstract class ProtectDevice<D extends ProtectProjectionMap[DeviceCollect
 
     if(this.hints.motionDuration !== PROTECT_MOTION_DURATION) {
 
-      this.log.info("Motion event duration set to %s seconds.", this.hints.motionDuration);
+      this.log.info("Motion event duration set to %s.", formatSeconds(this.hints.motionDuration));
     }
 
     if(this.hints.occupancyDuration !== PROTECT_OCCUPANCY_DURATION) {
 
-      this.log.info("Occupancy event duration set to %s seconds.", this.hints.occupancyDuration);
+      this.log.info("Occupancy event duration set to %s.", formatSeconds(this.hints.occupancyDuration));
     }
 
     return true;

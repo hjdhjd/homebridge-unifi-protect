@@ -38,6 +38,7 @@ import type { Sensor } from "unifi-protect";
 import type { TestLogEntry } from "homebridge-plugin-utils/testing";
 import type { TestProtectAccessory } from "../testing.helpers.ts";
 import assert from "node:assert/strict";
+import { formatSeconds } from "homebridge-plugin-utils";
 import { makeTestNvr } from "../nvr/testing.helpers.ts";
 
 // Every harness controller this suite opens, drained in afterEach so the controller lifetime signal bounds each test's constructions rather than the file's. The builder
@@ -289,7 +290,7 @@ describe("base ProtectDevice feature-option hints derivation (device-hints conce
 
       // The exact value is asserted so a no-op override (motionDuration staying at the default 10) fails loudly rather than passing vacuously.
       assert.equal(hints.motionDuration, 20, "the value-option override set motionDuration to 20");
-      assert.ok(loggedAt(built.logEntries, "info", "Motion event duration set to 20 seconds."), "the motion-duration deviation log fired with the override value");
+      assert.ok(loggedAt(built.logEntries, "info", "Motion event duration set to 20 s."), "the motion-duration deviation log fired with the override value");
 
       // The sibling duration stays at its default, so the override is scoped to the one option.
       assert.equal(hints.occupancyDuration, 300, "occupancyDuration stays at its default");
@@ -304,7 +305,7 @@ describe("base ProtectDevice feature-option hints derivation (device-hints conce
       const hints: Readonly<ProtectHints> = device.hints;
 
       assert.equal(hints.occupancyDuration, 120, "the value-option override set occupancyDuration to 120");
-      assert.ok(loggedAt(built.logEntries, "info", "Occupancy event duration set to 120 seconds."),
+      assert.ok(loggedAt(built.logEntries, "info", "Occupancy event duration set to " + formatSeconds(120) + "."),
         "the occupancy-duration deviation log fired with the override value");
 
       assert.equal(hints.motionDuration, 10, "motionDuration stays at its default");
@@ -323,7 +324,7 @@ describe("base ProtectDevice feature-option hints derivation (device-hints conce
 
       // The override sets the raw value to 1; the clamp floor (motionDuration >= 2) raises it to 2, and the deviation log (2 !== 10) reports the clamped value.
       assert.equal(hints.motionDuration, 2, "the sub-floor override clamped motionDuration up to 2");
-      assert.ok(loggedAt(built.logEntries, "info", "Motion event duration set to 2 seconds."), "the deviation log reported the clamped value (2)");
+      assert.ok(loggedAt(built.logEntries, "info", "Motion event duration set to 2 s."), "the deviation log reported the clamped value (2)");
     });
 
     test("Enable.Motion.OccupancySensor.Duration.1 clamps occupancyDuration up to 60 and logs the clamped value", () => {
@@ -336,7 +337,7 @@ describe("base ProtectDevice feature-option hints derivation (device-hints conce
 
       // The override sets the raw value to 1; the clamp floor (occupancyDuration >= 60) raises it to 60, and the deviation log (60 !== 300) reports the clamped value.
       assert.equal(hints.occupancyDuration, 60, "the sub-floor override clamped occupancyDuration up to 60");
-      assert.ok(loggedAt(built.logEntries, "info", "Occupancy event duration set to 60 seconds."), "the deviation log reported the clamped value (60)");
+      assert.ok(loggedAt(built.logEntries, "info", "Occupancy event duration set to 1 min."), "the deviation log reported the clamped value (60)");
     });
   });
 

@@ -965,7 +965,7 @@ describe("doorbell capability observer effects and the trigger ring (doorbell-ef
       await settle();
 
       assert.equal(messageSwitch.getCharacteristic(Characteristic.On).value, true, "the echoed message turns its switch on, which is where the set is logged");
-      assert.ok(loggedAt(built.logEntries, "info", "Doorbell message set (30 seconds): Back soon."), "the set line carries the message's remaining duration in seconds");
+      assert.ok(loggedAt(built.logEntries, "info", "Doorbell message set (30 s): Back soon."), "the set line carries the message's remaining duration in seconds");
     });
 
     test("logs a set message with no duration when it carries no resetAt", async () => {
@@ -982,7 +982,7 @@ describe("doorbell capability observer effects and the trigger ring (doorbell-ef
 
       assert.equal(messageSwitch.getCharacteristic(Characteristic.On).value, true, "the echoed message turns its switch on, which is where the set is logged");
       assert.ok(loggedAt(built.logEntries, "info", "Doorbell message set: Back soon."), "the set line names the message with no duration");
-      assert.ok(!loggedAt(built.logEntries, "info", "seconds)"), "no set line renders a duration for a message with no deadline");
+      assert.ok(!loggedAt(built.logEntries, "info", "Doorbell message set ("), "no set line renders a duration for a message with no deadline");
     });
 
     test("a replacement message moves the expiry deadline and survives the superseded message's original deadline", async () => {

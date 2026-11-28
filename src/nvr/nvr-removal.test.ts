@@ -412,7 +412,7 @@ describe("the removal-stability gate: narration", () => {
       pushGood(PROTECT_NVR_REMOVAL_STABILITY_WINDOW);
       gate.schedule({ accessory: accessory, reason: "The controller no longer reports this device.", stillGone: () => true });
 
-      assert.deepEqual(recorder.logLines, [ "The controller no longer reports this device.", "Victim: Delaying device removal for at least 60 seconds." ],
+      assert.deepEqual(recorder.logLines, [ "The controller no longer reports this device.", "Victim: Delaying device removal for at least 1 min." ],
         "the reason is narrated once at schedule time, followed by the delay line carrying the resolved interval");
 
       clock.advance(60000);
@@ -433,7 +433,7 @@ describe("the removal-stability gate: narration", () => {
       pushGood(PROTECT_NVR_REMOVAL_STABILITY_WINDOW);
       gate.schedule({ accessory: accessory, stillGone: () => true });
 
-      assert.deepEqual(delayingLines(recorder), ["Victim: Delaying device removal for at least 1 second."], "a single-second grace reads as one second, not one seconds");
+      assert.deepEqual(delayingLines(recorder), ["Victim: Delaying device removal for at least 1 s."], "a single-second grace reads as one second");
     } finally {
 
       controller.abort();

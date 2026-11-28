@@ -27,7 +27,7 @@ import type { Clock, HomebridgePluginLogging } from "homebridge-plugin-utils";
 import { PROTECT_NVR_REBOOT_CHECK_INTERVAL, PROTECT_NVR_REBOOT_CONFIRM_GRACE_MS, PROTECT_NVR_REBOOT_DEFERRAL_MAX, PROTECT_NVR_REBOOT_INTERVAL,
   PROTECT_NVR_REBOOT_MIN_INTERVAL } from "../settings.ts";
 import { REBOOT_EXPECTED_RETURN_MS, classifyRebootAttempt, computeInitialRebootDelay } from "./nvr-policy.ts";
-import { TimerRegistry, formatErrorMessage } from "homebridge-plugin-utils";
+import { TimerRegistry, formatErrorMessage, formatMs } from "homebridge-plugin-utils";
 import type { NvrPhase } from "./nvr.ts";
 import { exhaustiveGuard } from "../types.ts";
 
@@ -237,8 +237,8 @@ export class RebootScheduler {
 
         // Surface the ceiling-forced case so an operator can see why the reboot fired despite active recordings. This is rare; an info log keeps the signal visible
         // without turning a benign event into a warning.
-        this.#log.info("Proceeding with scheduled controller reboot after %s minutes of deferrals; %s camera%s still recording HKSV events but the deferral limit " +
-          "has been reached.", Math.round(deferralCeilingMs / 60000), activeRecordings, (activeRecordings === 1) ? " is" : "s are");
+        this.#log.info("Proceeding with scheduled controller reboot after %s of deferrals; %s camera%s still recording HKSV events but the deferral limit " +
+          "has been reached.", formatMs(deferralCeilingMs), activeRecordings, (activeRecordings === 1) ? " is" : "s are");
 
         break;
 

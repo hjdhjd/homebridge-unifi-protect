@@ -22,10 +22,10 @@
  * the current connection.
  */
 import type { Clock, HomebridgePluginLogging, Nullable } from "homebridge-plugin-utils";
+import { TimerRegistry, formatSeconds } from "homebridge-plugin-utils";
 import { computeStableSince, isStabilityWindowElapsed } from "./nvr-policy.ts";
 import { PROTECT_NVR_REMOVAL_STABILITY_WINDOW } from "../settings.ts";
 import type { ProtectAccessory } from "../types.ts";
-import { TimerRegistry } from "homebridge-plugin-utils";
 import { isolateAccessoryChange } from "./nvr-accessory-change.ts";
 
 /**
@@ -244,7 +244,7 @@ export class RemovalStabilityGate {
       return;
     }
 
-    this.#log.info("%s: Delaying device removal for at least %s second%s.", accessory.displayName, delayInterval, delayInterval > 1 ? "s" : "");
+    this.#log.info("%s: Delaying device removal for at least %s.", accessory.displayName, formatSeconds(delayInterval));
 
     // The grace's removal runs from a timer the registry fires with no catch around it, so the isolation takes the timer's whole body, the re-check included: a throw
     // from the re-check or from the removal would otherwise escape the timer and take Homebridge down rather than cost this accessory its removal.

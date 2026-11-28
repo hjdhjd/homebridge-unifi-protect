@@ -92,7 +92,7 @@ function delayingLines(entries: readonly TestLogEntry[]): string[] {
 // The delay line the gate emits for an accessory at the registered sixty-second default.
 function defaultDelayLine(accessory: TestProtectAccessory): string {
 
-  return accessory.displayName + ": Delaying device removal for at least 60 seconds.";
+  return accessory.displayName + ": Delaying device removal for at least 1 min.";
 }
 
 describe("package camera remove-on-false (BC2)", () => {
