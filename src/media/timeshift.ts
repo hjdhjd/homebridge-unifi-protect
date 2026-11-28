@@ -4,18 +4,17 @@
  */
 import type { Clock, HomebridgePluginLogging, Nullable } from "homebridge-plugin-utils";
 import type { LivestreamAudioFormat, LivestreamVideoFormat } from "./stream-delegate.ts";
-import { PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_API_IDR_INTERVAL, PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS, PROTECT_SEGMENT_RESOLUTION }
-  from "../settings.ts";
-import { findKeyframe, formatErrorMessage, startsWithKeyframe } from "homebridge-plugin-utils";
+import { PROTECT_KEYFRAME_STALE_AGE, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_API_IDR_INTERVAL, PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS,
+  PROTECT_SEGMENT_RESOLUTION } from "../settings.ts";
+import { findKeyframe, startsWithKeyframe } from "homebridge-plugin-utils";
 import { livestreamAudioFormat, livestreamVideoFormat } from "./stream-delegate.ts";
+import { logLivestreamIterationError, selfHealLivestream } from "./livestream.ts";
 import type { ChannelProfile } from "./resolution.ts";
 import { EventEmitter } from "node:events";
-import { LIVE_SELF_HEAL_THRESHOLD } from "./livestream-recovery-policy.ts";
 import type { LivestreamSubscription } from "./livestream.ts";
 import type { ProtectCameraHost } from "./camera-host.ts";
 import { ProtectLivestreamUnavailableError } from "unifi-protect";
 import type { Segment } from "unifi-protect";
-import { logLivestreamIterationError } from "./livestream.ts";
 
 // Why the standing buffer stopped, carried by the `stopped` event. "ended" is a recoverable end - a deliberate stop, a codec-change restart, or an unexpected iterator
 // death - that the supervisor re-establishes from immediately; "giveUp" is the recovery policy's exhaustion, which the supervisor leaves to the availability edge and
@@ -264,7 +263,7 @@ export class ProtectTimeshiftBuffer extends EventEmitter<TimeshiftBufferEvents> 
       // Logging and self-healing are separate concerns: classify and log the iterator error for the user, then decide whether this error is the recovery
       // policy's give-up and a wedged camera should be rebooted to reset its livestream endpoint.
       logLivestreamIterationError({ consumer: "Timeshift buffer", error, log: this.log });
-      this.selfHeal(error);
+      selfHealLivestream({ error, host: this.protectCamera, log: this.log });
     } finally {
 
       if(this.subscription?.id === subscription.id) {
@@ -272,30 +271,6 @@ export class ProtectTimeshiftBuffer extends EventEmitter<TimeshiftBufferEvents> 
         this.finalizeSubscription();
       }
     }
-  }
-
-  // Reboot a wedged camera to recover its livestream, the consumer half of the recovery policy's self-heal. The recovery policy gives up - and
-  // the iterator throws ProtectLivestreamUnavailableError carrying the attempt count - only after LIVE_SELF_HEAL_THRESHOLD consecutive failed reconnects on a
-  // reachable controller (a drowning controller waits indefinitely without ever giving up, so this is never reached for an overloaded controller). When that
-  // give-up arrives, self-healing is enabled, the camera is reachable, and we are not tearing the controller down ourselves, we reboot the camera to reset its
-  // livestream endpoint. The reconciler re-establishes the timeshift once the camera comes back online, so there is nothing to resubscribe here. The reboot is
-  // naturally rate-limited: each successful re-establish resets the pool's attempt counter to zero, so a flapping camera cannot reboot in a tight loop.
-  private selfHeal(error: unknown): void {
-
-    if(!(error instanceof ProtectLivestreamUnavailableError) || (error.attempts < LIVE_SELF_HEAL_THRESHOLD)) {
-
-      return;
-    }
-
-    if(!this.protectCamera.hasFeature("Device.SelfHealing") || !this.protectCamera.isReachable || (this.protectCamera.nvr.phase === "shuttingDown")) {
-
-      return;
-    }
-
-    this.log.warn("Rebooting the camera to recover its livestream after %s failed reconnection attempts.", error.attempts.toString());
-
-    this.protectCamera.reboot().catch((rebootError: unknown) => this.log.error("The camera could not be rebooted during livestream self-healing: %s.",
-      formatErrorMessage(rebootError)));
   }
 
   // Reset transmit-session state after the backing subscription has ended. Called from both stop() (explicit teardown) and the consumeSegments finally
@@ -571,7 +546,7 @@ export class ProtectTimeshiftBuffer extends EventEmitter<TimeshiftBufferEvents> 
     }
 
     // A keyframe was seen but is older than 2x the IDR interval: the livestream has likely stalled, so decline rather than serve a frozen image.
-    if((this.clock.now() - this._lastKeyframeTime) > (PROTECT_LIVESTREAM_API_IDR_INTERVAL * 2 * 1000)) {
+    if((this.clock.now() - this._lastKeyframeTime) > PROTECT_KEYFRAME_STALE_AGE) {
 
       return { kind: "stale" };
     }

@@ -29,6 +29,7 @@ export interface ScopedDevice {
   airQuality?: Record<string, ScopedReading | undefined>;
   featureFlags?: Record<string, unknown> & { smartDetectTypes?: string[] };
   modelKey: string;
+  videoCodec?: string;
 }
 
 /* Whether an air-quality reading is live. The controller reports a reading its hardware does not measure as an "unknown" status carrying no value, and anything else
@@ -73,7 +74,10 @@ export function validOption(device: ScopedDevice | undefined, option: FeatureOpt
 
     case "camera": {
 
-      return !meta.hasCameraFeature || meta.hasCameraFeature.some((flag) => flags?.[flag]);
+      // The codec gate reads the codec the camera's record names, the one it streams rather than the ones its feature flags say it supports, and a record naming
+      // none is offered no option the gate guards.
+      return (!meta.hasCameraFeature || meta.hasCameraFeature.some((flag) => flags?.[flag])) &&
+        (!meta.videoCodec || ((device.videoCodec !== undefined) && meta.videoCodec.includes(device.videoCodec)));
     }
 
     case "light": {

@@ -100,6 +100,14 @@ export const PROTECT_HKSV_SHADOW_FLOOR_MS = PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_
 // every consumer it feeds - HomeKit Secure Video event look-back, buffer-backed live views, and snapshots.
 export const PROTECT_TIMESHIFT_BUFFER_MAXDURATION = PROTECT_LIVESTREAM_API_IDR_INTERVAL * 1000 * 2;
 
+// The age, in milliseconds, past which a keyframe is too old to snapshot from. A stream that has gone this long without one has likely stalled, and an image taken
+// from it would be frozen: a snapshot takes another source instead. It is twice the livestream API's I-frame interval, the same span the standing buffer keeps.
+export const PROTECT_KEYFRAME_STALE_AGE = PROTECT_LIVESTREAM_API_IDR_INTERVAL * 1000 * 2;
+
+// How far back, in milliseconds, a recording reaches before HomeKit asks for it on a camera whose recordings HAP-NodeJS builds from its own camera buffer, which is
+// HAP-NodeJS's own default for that buffer.
+export const PROTECT_HKSV_PREBUFFER = 5000;
+
 // The channel-selection target for a pixel-constrained hardware encoder (such as a Raspberry Pi): the substrate channel policy picks the highest-quality channel at or
 // below this by pixel count on such a host. Deliberately not named with "RESOLUTION" - in this file that word denotes the buffer's time-granularity, not a pixel
 // dimension.

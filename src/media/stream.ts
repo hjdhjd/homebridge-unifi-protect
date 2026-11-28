@@ -6,31 +6,30 @@
  */
 import { AudioRecordingCodecType, AudioStreamingCodecType, AudioStreamingSamplerate, BackpressureWriter, FfmpegOptions,
   H264Level, H264Profile, HKSV_FRAGMENT_LENGTH, HbpuAbortError, MediaContainerType, Mp4FrameFeed, SRTPCryptoSuites,
-  StreamRequestTypes, VideoCodecType, formatBps, formatErrorMessage, formatUrlHost, guardedDispatch, isHbpuAbortReason, mqttTopic } from "homebridge-plugin-utils";
+  StreamRequestTypes, VideoCodecType, formatBps, formatErrorMessage, formatUrlHost, guardedDispatch, isHbpuAbortReason } from "homebridge-plugin-utils";
 import type { CameraController, CameraControllerOptions, CameraStreamingDelegate, HAP, PrepareStreamCallback, PrepareStreamRequest, PrepareStreamResponse, Resolution,
   SnapshotRequest, SnapshotRequestCallback, StartStreamRequest, StreamRequestCallback, StreamingRequest } from "homebridge";
 import type { Clock, HomebridgePluginLogging, IpFamily, Nullable, PortReservation, RtpDemuxerHandle, StreamingProcess } from "homebridge-plugin-utils";
 import type { ControllerIdentity, StreamingDelegate, StreamingDelegateFactory } from "./stream-delegate.ts";
+import { DELEGATE_LINES, controllerIdentityOf, isCleanTalkbackStop, lightPackageFlashlight, recordingAdvertisementOf, streamingSamplerates } from "./stream-delegate.ts";
 import { HARDWARE_TRANSCODE_MARKER, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVE_VIEW_START_DEADLINE_MS,
   PROTECT_PROBESIZE_OVERRIDE_MAX, PROTECT_PROBESIZE_OVERRIDE_PERMANENT_THRESHOLD, PROTECT_PROBESIZE_OVERRIDE_RESET_MS,
   PROTECT_TIMESHIFT_BUFFER_MAXDURATION } from "../settings.ts";
-import { ProtectReservedNames, isPackageCameraContext } from "../types.ts";
-import { controllerIdentityOf, recordingAdvertisementOf, streamingSamplerates } from "./stream-delegate.ts";
 import { resolveChannelRequest, resolveTranscodeDecision, resolveVideoEncoding } from "./stream-encode-policy.ts";
 import type { AdvertisedStreams } from "../devices/cameras/camera.ts";
 import type { ChannelProfile } from "./resolution.ts";
 import type { LivestreamSubscription } from "./livestream.ts";
-import { ProtectAbortedError } from "unifi-protect";
 import type { ProtectCameraHost } from "./camera-host.ts";
-import type { ProtectNvr } from "../nvr/nvr.ts";
 import type { ProtectPlatform } from "../platform.ts";
 import { ProtectRecordingDelegate } from "./record.ts";
 import { ProtectSnapshot } from "./snapshot.ts";
+import { ProtectTierDelegate } from "./stream-tier.ts";
 import { ProtectTimeshiftSupervisor } from "./timeshift-supervisor.ts";
+import type { SnapshotSource } from "./timeshift.ts";
 import type { TalkbackSession } from "unifi-protect";
+import { isPackageCameraContext } from "../types.ts";
 import { liveViewOnFailed } from "./stream-ffmpeg-process.ts";
 import { logLivestreamIterationError } from "./livestream.ts";
-import { mqttTopics } from "../mqtt.ts";
 import { resolveSessionSource } from "./stream-source-policy.ts";
 
 interface OngoingSessionEntry {
@@ -85,24 +84,6 @@ interface SessionInfo {
 
   // RTP synchronization source.
   videoSSRC: number;
-}
-
-/**
- * Classify a talkback teardown as a clean stop rather than a fault: either the session's own AbortController fired (our own teardown), or unifi-protect's typed
- * abort surfaced. Each talkback-adjacent failure site in startStream - the RTP demuxer's mediaReady wait, the open-call catch, and the in-flight send catch -
- * consumes this one definition, so the clean-versus-fault decision lives in a single place. unifi-protect raises ProtectAbortedError for a talkback session our
- * signal stops, on its connect or its send, and for a controller connection disposed while a talkback is still connecting, which is a stop too and not a fault of
- * the return audio. The signal.aborted arm is required, not the error type alone: the demuxer's mediaReady rejects with the session signal's own reason, which is
- * HBPU's abort error rather than any unifi-protect error, so the error type alone would read our own teardown as a fault.
- *
- * @param error  - What the talkback's wait, open or send rejected with.
- * @param signal - The session's own signal, aborted by the session's teardown.
- *
- * @returns `true` for a clean stop, which is noted quietly, and `false` for a fault, which is logged as an error.
- */
-export function isCleanTalkbackStop(error: unknown, signal: AbortSignal): boolean {
-
-  return signal.aborted || (error instanceof ProtectAbortedError);
 }
 
 /* One camera's probesize self-tuning: how many bytes FFmpeg is told to analyze before it may act on a stream, raised whenever FFmpeg gives up trying to make sense of
@@ -202,7 +183,6 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
   private readonly hap: HAP;
   public hksv: Nullable<ProtectRecordingDelegate>;
   public readonly log: HomebridgePluginLogging;
-  private readonly nvr: ProtectNvr;
   private ongoingSessions: Map<string, OngoingSessionEntry>;
   private pendingSessions: Map<string, SessionInfo>;
   public readonly platform: ProtectPlatform;
@@ -227,7 +207,6 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
     this.hap = protectCamera.api.hap;
     this.hksv = null;
     this.log = protectCamera.log;
-    this.nvr = protectCamera.nvr;
     this.ongoingSessions = new Map();
     this.protectCamera = protectCamera;
     this.pendingSessions = new Map();
@@ -381,42 +360,14 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
     this.controller = new this.hap.CameraController(options);
   }
 
-  // HomeKit image snapshot request handler. HomeKit invokes this without awaiting the returned value, so the async work is routed through guardedDispatch: a fault never
-  // floats as an unhandled rejection, and when HomeKit supplied a callback it is answered exactly once (a fault before the answer is delivered to HomeKit through the
-  // callback itself). The callback is optional here - an internal MQTT-only snapshot omits it - so we take the callback overload when it is present and the callback-less
-  // overload when it is not.
+  // HomeKit image snapshot request handler, and the MQTT snapshot set's, answered and published by the camera's snapshot acquisition.
   public handleSnapshotRequest(request?: SnapshotRequest, callback?: SnapshotRequestCallback): void {
 
-    if(callback) {
-
-      guardedDispatch({ callback, handler: (answer) => this.acquireAndPublishSnapshot(request, answer), label: "snapshot request", log: this.log });
-
-      return;
-    }
-
-    guardedDispatch({ handler: () => this.acquireAndPublishSnapshot(request), label: "snapshot request", log: this.log });
+    this.snapshot.handleRequest(request, callback);
   }
 
-  // Acquire a snapshot and publish it to MQTT. Answers the supplied callback (when HomeKit provided one) with the image or a retrieval failure, then publishes the
-  // snapshot as a data URL. Shared by both handleSnapshotRequest dispatch branches so the acquisition and publish path is written once.
-  private async acquireAndPublishSnapshot(request?: SnapshotRequest, answer?: SnapshotRequestCallback): Promise<void> {
-
-    const snapshot = await this.snapshot.getSnapshot(request);
-
-    // No snapshot was returned - we're done here.
-    if(!snapshot) {
-
-      answer?.(new Error(this.protectCamera.accessoryName + ": Unable to retrieve a snapshot"));
-
-      return;
-    }
-
-    // Return the image to HomeKit.
-    answer?.(undefined, snapshot);
-
-    // Publish the snapshot as a data URL to MQTT, if configured.
-    this.nvr.mqtt?.publishGuarded(mqttTopic(this.protectCamera.mac, mqttTopics.snapshot.topic), "data:image/jpeg;base64," + snapshot.toString("base64"));
-  }
+  // What the newest keyframe comes from: the standing buffer.
+  public readonly keyframeSource = "timeshift buffer";
 
   // Prepare to launch the video stream. HomeKit invokes this without awaiting, so the async preparation is routed through guardedDispatch: a fault never floats and the
   // callback is answered exactly once (a fault before the response is delivered to HomeKit through the callback itself).
@@ -467,7 +418,8 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
 
     if(!hasAudioSupport) {
 
-      this.log.info("Audio support disabled.%s", isAudioEnabled ? " A version of FFmpeg that is compiled with fdk_aac support is required to support audio." : "");
+      this.log.info(DELEGATE_LINES.audioDisabled + "%s",
+        isAudioEnabled ? " A version of FFmpeg that is compiled with fdk_aac support is required to support audio." : "");
     }
 
     let rtpDemuxer: Nullable<RtpDemuxerHandle> = null;
@@ -822,17 +774,9 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
     // If we are streaming the package camera, and it's dark outside, activate the flashlight on the camera. We record that on the session itself so the single
     // prepared-session disposal path can turn it back off on any failed start, and stopStream can turn it off on a normal stop - the session field is the one record of
     // the toggle.
-    if(isPackageCameraContext(this.protectCamera.accessory.context)) {
+    if(lightPackageFlashlight(this.protectCamera)) {
 
-      const flashlightService = this.protectCamera.accessory.getServiceById(this.hap.Service.Lightbulb, ProtectReservedNames.LIGHTBULB_PACKAGE_FLASHLIGHT);
-
-      // If we're already on, we assume the user's activated it and we'll leave it untouched. Otherwise, we'll toggle it on and off when we begin and end streaming.
-      if(this.protectCamera.ufp.isDark && flashlightService && !flashlightService.getCharacteristic(this.hap.Characteristic.On).value) {
-
-        // The camera runs the flashlight's own set body, past the refusal a HomeKit write meets.
-        this.protectCamera.driveFlashlight(true);
-        sessionInfo.toggleLight = true;
-      }
+      sessionInfo.toggleLight = true;
     }
 
     // If we have the timeshift buffer enabled, and we've selected the same quality for the livestream as our timeshift buffer, we use the timeshift buffer to
@@ -1338,12 +1282,12 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
           // an error. The shared predicate owns the clean-versus-fault decision.
           if(isCleanTalkbackStop(error, sessionInfo.abortController.signal)) {
 
-            this.log.debug("Return audio channel closed.", { error });
+            this.log.debug(DELEGATE_LINES.talkbackClosed, { error });
 
             return;
           }
 
-          this.log.error("The return audio channel encountered an error: %s.", formatErrorMessage(error));
+          this.log.error(DELEGATE_LINES.talkbackFaulted, formatErrorMessage(error));
         }).finally(() => void tb[Symbol.asyncDispose]());
       } catch(error) {
 
@@ -1352,10 +1296,10 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
         // negotiation or open failure) keeps the error path. Either way we continue without talkback.
         if(isCleanTalkbackStop(error, sessionInfo.abortController.signal)) {
 
-          this.log.info("The talkback connection was stopped.");
+          this.log.info(DELEGATE_LINES.talkbackStopped);
         } else {
 
-          this.log.error("Unable to connect to the return audio channel: %s.", formatErrorMessage(error));
+          this.log.error(DELEGATE_LINES.talkbackOpenFailed, formatErrorMessage(error));
         }
       }
     }
@@ -1454,7 +1398,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
         }
 
         // Inform the user.
-        this.log.info("Stopped video streaming session.");
+        this.log.info(DELEGATE_LINES.streamingStopped);
 
         // Release our port reservations. Disposal is a pure in-memory release that resolves on the same microtask (no I/O), so the fire-and-forget keeps stopStream
         // synchronous.
@@ -1548,6 +1492,24 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
   public get probesize(): number {
 
     return this.probesizeTuning.effective;
+  }
+
+  // Whether HomeKit has recording switched on, which the recording delegate holds as HomeKit last set it. A camera that cannot back HKSV has no recording delegate.
+  public get isRecordingEnabled(): boolean {
+
+    return this.hksv?.isRecording ?? false;
+  }
+
+  // Whether a recording is being sent to HomeKit, which the recording delegate knows from its own transmit.
+  public get isRecordingTransmitting(): boolean {
+
+    return this.hksv?.isTransmitting ?? false;
+  }
+
+  // The newest keyframe for a snapshot, which the standing buffer answers with its freshness-aware snapshot source.
+  public latestKeyframe(): SnapshotSource {
+
+    return this.timeshift?.buffer.snapshotSource() ?? { kind: "empty" };
   }
 }
 
@@ -1643,9 +1605,11 @@ export function isFfmpegVerbose(host: Pick<ProtectCameraHost, "hasFeature" | "pl
   return host.hasFeature("Log.FFmpeg") || host.hasFeature("Debug.Video.FFmpeg") || host.platform.config.verboseFfmpeg;
 }
 
-// The production StreamingDelegateFactory: builds the concrete FFmpeg-backed delegate. The platform holds this typed as the abstraction; a test platform substitutes a
-// stub. The factory's create is exactly a constructor call, so wiring construction through it is behavior-neutral.
+// The production StreamingDelegateFactory: builds the delegate on HAP-NodeJS's multi-tier camera stack for a camera holding that decision, and the concrete FFmpeg-backed
+// delegate for every other camera. The platform holds this typed as the abstraction; a test platform substitutes a stub. The factory's create is exactly a constructor
+// call, so wiring construction through it is behavior-neutral, and a throw from the constructor it calls reaches the caller as it is.
 export const streamingDelegateFactory: StreamingDelegateFactory = {
 
-  create: (camera: ProtectCameraHost, derived: AdvertisedStreams): StreamingDelegate => new ProtectStreamingDelegate(camera, derived.resolutions, derived)
+  create: (camera: ProtectCameraHost, derived: AdvertisedStreams): StreamingDelegate => camera.usesTierStack ? new ProtectTierDelegate(camera, derived) :
+    new ProtectStreamingDelegate(camera, derived.resolutions, derived)
 };

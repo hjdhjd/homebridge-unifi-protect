@@ -1,8 +1,9 @@
 /* Copyright(C) 2017-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
  * stream-start.test.ts: Behavior coverage of a live view's start on the real streaming delegate - the command each kind of live view hands FFmpeg, the input a
- * buffer-backed view feeds it, and what a failed FFmpeg, a livestream that never establishes and an offline camera each do to the start - and of a two-way audio
- * view's prepare and start: its demuxer and ports, its return audio toward the camera or through the controller's talkback channel, and each way that path can end.
+ * buffer-backed view feeds it, and what a failed FFmpeg, a livestream that never establishes and an offline camera each do to the start, the audio line and a package
+ * camera's flashlight among what it decides - and of a two-way audio view's prepare and start: its demuxer and ports, its return audio toward the camera or through
+ * the controller's talkback channel, and each way that path can end.
  *
  * Every row runs the real ProtectStreamingDelegate over the camera-host double, driven the way HomeKit drives it: a prepare, then a START through
  * handleStreamRequest. The delegate builds its FFmpeg processes through the platform's streaming process factory, here HBPU's TestStreamingProcessFactory, so a row
@@ -22,7 +23,6 @@ import type { ControllableLivestreamDouble, TestCameraHost } from "./testing.hel
 import type { LivestreamDescription, ProtectCameraTalkbackConfig } from "unifi-protect";
 import type { Nullable, VideoEncoderOptions } from "homebridge-plugin-utils";
 import type { PrepareStreamRequest, PrepareStreamResponse, StartStreamRequest, VideoInfo } from "homebridge";
-import { ProtectStreamingDelegate, isCleanTalkbackStop } from "./stream.ts";
 import type { TestClock, TestLogEntry, TestSocketBind } from "homebridge-plugin-utils/testing";
 import { TestExecProcessFactory, TestProbeSocketFactory, TestRtpDemuxerFactory, TestStreamingProcessFactory, capturingLog, expectAt, hardwareDecoderRefusalLine,
   linesAt, logCount, present, settle, settleUntil } from "homebridge-plugin-utils/testing";
@@ -31,7 +31,8 @@ import { endPendingProcesses, makeChannelProfile, makeControllableLivestreamDoub
   makeTestCameraHost } from "./testing.helpers.ts";
 import type { ChannelProfile } from "./resolution.ts";
 import { PROTECT_LIVE_VIEW_START_DEADLINE_MS } from "../settings.ts";
-import { ProtectAbortedError } from "unifi-protect";
+import { ProtectReservedNames } from "../types.ts";
+import { ProtectStreamingDelegate } from "./stream.ts";
 import { TestTalkbackFactory } from "unifi-protect/testing";
 import type { TestTalkbackSocket } from "unifi-protect/testing";
 import assert from "node:assert/strict";
@@ -793,6 +794,42 @@ describe("a live view's start that ends before it runs", () => {
   });
 });
 
+describe("a live view's start - the audio line and a package camera's flashlight", () => {
+
+  test("a view that starts with audio off writes the audio line as its words read", async () => {
+
+    const rig = await arrangeLiveView({ input: "rtsp", transcode: false });
+
+    await startLiveView(rig);
+
+    assert.deepEqual(linesAt(rig.logEntries, "info").filter((line) => line.startsWith("Audio support")), ["Audio support disabled."],
+      "the line is written once, in its own words");
+
+    await endLiveView(rig);
+  });
+
+  test("a package camera's view lights its flashlight in the dark and leaves it alone in the light", async () => {
+
+    for(const isDark of [ true, false ]) {
+
+      // eslint-disable-next-line no-await-in-loop -- Each scene is its own view.
+      const rig = await arrangeLiveView({ input: "rtsp", transcode: false });
+
+      rig.host.accessory.context.packageCamera = "INVENTED0001";
+      rig.host.accessory.addService(new rig.host.api.hap.Service.Lightbulb("Test Camera Flashlight", ProtectReservedNames.LIGHTBULB_PACKAGE_FLASHLIGHT));
+      rig.host.ufp = { ...rig.host.ufp, isDark };
+
+      // eslint-disable-next-line no-await-in-loop -- Each scene is its own view.
+      await startLiveView(rig);
+
+      assert.deepEqual(rig.host.driveFlashlightCalls, isDark ? [true] : [], isDark ? "a dark scene lights the flashlight" : "a lit scene leaves it alone");
+
+      // eslint-disable-next-line no-await-in-loop -- Each scene is its own view.
+      await endLiveView(rig);
+    }
+  });
+});
+
 // The lines a two-way view's return audio and talkback write, transcribed rather than referenced so a sentence that drifts by a character in its one home reddens a
 // row.
 const UNAVAILABLE_LINE = "Two-way audio is unavailable for the remainder of this session. The audio return channel could not be established.";
@@ -1018,6 +1055,18 @@ describe("a two-way audio view's start - the live view, the return audio and the
     await settle();
 
     assertClosed(socket);
+
+    await endLiveView(rig);
+  });
+
+  test("a relayed view opens its talkback session in AAC, the codec its return audio is encoded in", async () => {
+
+    const rig = await arrangeLiveView({ input: "rtsp", transcode: false, twoWay: "relayed" });
+
+    await startTwoWayView(rig);
+    await forwardFirstPacket(rig);
+
+    assert.equal(expectAt(rig.host.talkbackFactory.connectCalls, 0, "the talkback connect").audio, "aac", "the session is opened in AAC");
 
     await endLiveView(rig);
   });
@@ -1322,23 +1371,5 @@ describe("a live view's command - the hardware decoder's flags, a refusal its bu
       "the exact command, at debug under the platform's debug setting");
 
     await endLiveView(debug);
-  });
-});
-
-describe("isCleanTalkbackStop - a clean talkback stop told from a fault", () => {
-
-  // The relayed rows hold the signal's arm through a real session's stop. No row can raise unifi-protect's typed abort under a standing signal through the session,
-  // since the test factory's endpoint lookup always answers, so the decision is read directly: a controller connection disposed while a talkback connects ends it
-  // with that abort while the view's own signal stands.
-  test("unifi-protect's typed abort is a clean stop while the session's signal stands, any error is one once it has ended, and another error is a fault", () => {
-
-    const standing = new AbortController();
-    const ended = new AbortController();
-
-    ended.abort(new HbpuAbortError("shutdown"));
-
-    assert.equal(isCleanTalkbackStop(new ProtectAbortedError("An invented abort."), standing.signal), true, "a typed abort under a standing signal is a clean stop");
-    assert.equal(isCleanTalkbackStop(new Error("An invented fault."), ended.signal), true, "any rejection after the session's own teardown is a clean stop");
-    assert.equal(isCleanTalkbackStop(new Error("An invented fault."), standing.signal), false, "another error under a standing signal is a fault");
   });
 });

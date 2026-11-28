@@ -9,9 +9,9 @@
 import type { API, CameraRecordingConfiguration, CameraRecordingDelegate, HAP, RecordingPacket } from "homebridge";
 import { BackpressureWriter, HDSProtocolSpecificErrorReason, HKSV_TIMEOUT, guardedDispatch } from "homebridge-plugin-utils";
 import type { Clock, HomebridgePluginLogging, Nullable, RecordingProcess } from "homebridge-plugin-utils";
+import { DELEGATE_LINES, recordingAudioMatches, recordingLength, sampleRateHzOf } from "./stream-delegate.ts";
 import { PROTECT_HKSV_SHADOW_FLOOR_MS, PROTECT_HKSV_SHADOW_RECONNECT_MS, PROTECT_HKSV_SHADOW_SAFETY_MS } from "../settings.ts";
 import type { ProtectTimeshiftBuffer, SegmentRole } from "./timeshift.ts";
-import { recordingAudioMatches, sampleRateHzOf } from "./stream-delegate.ts";
 import type { ProtectAccessory } from "../types.ts";
 import type { ProtectCameraHost } from "./camera-host.ts";
 import type { ProtectTimeshiftSupervisor } from "./timeshift-supervisor.ts";
@@ -121,7 +121,7 @@ export class ProtectRecordingDelegate implements CameraRecordingDelegate {
     // we haven't written `_isRecording` yet.
     if(!active && this.isRecording) {
 
-      this.log.info("Disabling HomeKit Secure Video event recording.");
+      this.log.info(DELEGATE_LINES.recordingDisabled);
     }
 
     // The single source of truth for "does HomeKit want us to be recording?". The supervisor receives it as pushed demand below to compute desired timeshift state.
@@ -651,39 +651,13 @@ export class ProtectRecordingDelegate implements CameraRecordingDelegate {
       // prebuffer blob's real fragment count plus each live fragment), so multiplying it by the segment length gives the transmitted-video length exactly.
       const recordedSeconds = (this.session.timeshiftedSegments * this.timeshift.segmentLength) / 1000;
 
-      let recordedTime;
-      let timeUnit;
-
-      // Format the duration for the user...we show raw seconds for sub-second durations, rounded seconds for short events, and a clock-style format for longer ones.
-      if(recordedSeconds < 1) {
-
-        recordedTime = recordedSeconds.toString();
-        timeUnit = "second";
-      } else if(recordedSeconds < 60) {
-
-        recordedTime = Math.round(recordedSeconds).toString();
-        timeUnit = "second";
-      } else {
-
-        const hours = Math.floor(recordedSeconds / 3600);
-        const minutes = Math.floor((recordedSeconds % 3600) / 60);
-        const seconds = Math.floor(recordedSeconds % 60);
-
-        if(hours > 0) {
-
-          recordedTime = hours.toString().padStart(2, "0") + ":" + minutes.toString().padStart(2, "0") + ":" + seconds.toString().padStart(2, "0");
-          timeUnit = "hour";
-        } else {
-
-          recordedTime = minutes.toString() + ":" + seconds.toString().padStart(2, "0");
-          timeUnit = "minute";
-        }
-      }
+      // Format the duration for the user, in the one form every recording line shares.
+      const { time, unit } = recordingLength(recordedSeconds);
 
       // Inform the user if they've enabled logging.
       if((reason === HDSProtocolSpecificErrorReason.NORMAL) && this.protectCamera.hints.logHksv) {
 
-        this.log.info("HKSV: transmitted a %s %s recording to HomeKit.", recordedTime, timeUnit);
+        this.log.info(DELEGATE_LINES.recordingTransmitted, time, unit);
       }
     }
 
@@ -695,7 +669,7 @@ export class ProtectRecordingDelegate implements CameraRecordingDelegate {
 
       case HDSProtocolSpecificErrorReason.NOT_ALLOWED:
 
-        reasonDescription = "HomeKit stopped allowing the camera to record, as it does when the camera is turned off in the Home app.";
+        reasonDescription = DELEGATE_LINES.recordingNotAllowed;
 
         break;
 
@@ -771,7 +745,7 @@ export class ProtectRecordingDelegate implements CameraRecordingDelegate {
         ", pacing delay: " + Math.round(this.session.lastPacingDelay).toString() +
         "/" + Math.round(this.session.maxPacingDelay).toString() + "ms last/peak" + this.reserveTelemetry() + ")" : "";
 
-      this.log.error("HKSV recording event ended early: %s%s", reasonDescription, telemetry);
+      this.log.error(DELEGATE_LINES.recordingEndedEarly, reasonDescription, telemetry);
 
       // Dump FFmpeg's stderr output for post-mortem analysis. This is gated behind the telemetry feature flag to avoid log noise for normal users.
       if(this.protectCamera.hasFeature("Debug.Video.HKSV.Telemetry") && ffmpegStderrLog.length) {

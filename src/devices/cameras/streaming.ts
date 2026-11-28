@@ -10,6 +10,7 @@ import type { Nullable } from "homebridge-plugin-utils";
 import { ProtectDeviceCapability } from "../device-capability.ts";
 import type { ProtectNvr } from "../../nvr/nvr.ts";
 import type { StreamingDelegate } from "../../media/stream-delegate.ts";
+import { formatErrorMessage } from "homebridge-plugin-utils";
 
 /* The streaming capability composed onto a ProtectCamera: the camera family's whole streaming LIFECYCLE POLICY in one place - when a delegate may be built, when it is
  * rebuilt, when it is torn down, and which channel each consumer selects. The media machinery underneath (ProtectStreamingDelegate and everything it owns) is untouched
@@ -64,11 +65,11 @@ export class StreamingCapability extends ProtectDeviceCapability<ProtectCamera> 
     return this.#stream;
   }
 
-  // Whether this camera is currently transmitting a HomeKit Secure Video recording. Null-safe at both hops, so a camera with no delegate - or one with HKSV unconfigured
-  // - answers false rather than throwing.
+  // Whether this camera is currently transmitting a HomeKit Secure Video recording, as its delegate answers it. A camera with no delegate answers false rather than
+  // throwing.
   public get isRecordingTransmitting(): boolean {
 
-    return this.#stream?.hksv?.isTransmitting ?? false;
+    return this.#stream?.isRecordingTransmitting ?? false;
   }
 
   // Converge this camera's streaming surface: derive, publish the advertised list, and stand the delegate up the first time the derivation yields one.
@@ -104,6 +105,10 @@ export class StreamingCapability extends ProtectDeviceCapability<ProtectCamera> 
    * covers the rebuild path, which can reach here on an accessory mid-removal or after controller shutdown has begun: neither a being-removed camera nor a shutting-down
    * controller may register a controller that no teardown walk would ever reach. Returns whether this call built the delegate, so the caller can release whatever the
    * derivation carried that only a build would have taken over.
+   *
+   * A camera holding the multi-tier camera stack's decision whose delegate the stack refuses, its controller's constructor throwing for the description, says so, drops
+   * the decision for the rest of the run and derives again on the single-tier camera stack, which a later turn builds. A throw from the single-tier camera stack's
+   * delegate is no refusal: it reaches this method's caller as it was thrown.
    */
   #establish(derived: AdvertisedStreams): boolean {
 
@@ -123,7 +128,23 @@ export class StreamingCapability extends ProtectDeviceCapability<ProtectCamera> 
     this.host.onStreamingEstablish(derived);
 
     // Configure the video stream with the derived streams: the resolutions, the recording audio format, and the probe subscription the delegate's buffer adopts.
-    this.#stream = this.platform.streamingDelegateFactory.create(this.host, derived);
+    try {
+
+      this.#stream = this.platform.streamingDelegateFactory.create(this.host, derived);
+    } catch(error) {
+
+      if(!this.host.usesTierStack) {
+
+        throw error;
+      }
+
+      this.host.log.warn("Unable to set this camera up with the modern iOS 27 HomeKit camera support: %s. It will stream and record without it.",
+        formatErrorMessage(error));
+      this.host.dropTierStack();
+      void this.reconcile();
+
+      return false;
+    }
 
     // Fire up the controller and inform HomeKit about it. The controller's services are part of what Homebridge's accessory cache holds for the accessory, so we mark
     // it for the next save, at the cost of one batched save each start, when every camera establishes its controller anew.
@@ -172,6 +193,8 @@ export class StreamingCapability extends ProtectDeviceCapability<ProtectCamera> 
     // the runtime talkback path read it), while a transient incomplete-bootstrap drain that reports the speaker absent leaves an established hint untouched - the same
     // subtractive-conservative discipline, so a reconnect blip never disturbs two-way audio. The host's configureHints establishes the baseline at setup; this is
     // the only live refresher. Running before the no-delegate guard is what closes the deferred-build window.
+    const hadTwoWayAudio = this.host.hints.twoWayAudio;
+
     this.host.hints.twoWayAudio ||= this.host.ufp.featureFlags.hasSpeaker && this.hasFeature("Audio") && this.hasFeature("Audio.TwoWay");
     this.host.hints.twoWayAudioDirect ||= this.host.ufp.featureFlags.hasSpeaker && this.hasFeature("Audio") && this.hasFeature("Audio.TwoWay.Direct");
 
@@ -179,6 +202,14 @@ export class StreamingCapability extends ProtectDeviceCapability<ProtectCamera> 
     if(!this.#stream) {
 
       return;
+    }
+
+    // A camera on the multi-tier camera stack is never rebuilt for a capability the controller reports late, since removing its controller would clear the camera's
+    // recording state, and its talk button stands only where two-way audio read on as its delegate was built. Two-way audio that appears after that is said once, at
+    // the hint's rising edge, which a hint that never falls cannot repeat, and whatever the camera's connection reads, since nothing here waits on its connect.
+    if(this.host.usesTierStack && !hadTwoWayAudio && this.host.hints.twoWayAudio) {
+
+      this.host.log.info("Two-way audio became available after this camera was set up in HomeKit. Restart Homebridge to enable it.");
     }
 
     // The camera's record does not report it connected, so the reading waits for the connect re-run rather than rebuilding a controller for a camera that is away.
@@ -250,10 +281,10 @@ export class StreamingCapability extends ProtectDeviceCapability<ProtectCamera> 
   }
 
   // Reset the delegate's accumulated probesize self-tuning after a controller reboot. Every reboot re-adopts and restarts the camera's stream from scratch, so the
-  // per-camera latch it carries is stale; a camera with no delegate has nothing to reset.
+  // per-camera latch it carries is stale; a camera with no delegate, or a delegate that tunes no probesize, has nothing to reset.
   public recoverFromControllerReboot(): void {
 
-    this.#stream?.resetProbesizeOverride();
+    this.#stream?.resetProbesizeOverride?.();
   }
 
   /* Release the connection-dependent machinery this capability holds, for the controller-disconnect walk. Deliberately NOT the full teardown: this is a strict subset of

@@ -1724,7 +1724,7 @@ describe("a device's MQTT availability statement", () => {
 
     assert.deepEqual(statements(mqtt, mac), ["online retained"], "the observer's gate skipped the vanished record");
 
-    camera.publishAvailability();
+    camera.noteMembershipChanged();
 
     assert.equal(statements(mqtt, mac).at(-1), "offline retained", "and the statement the membership reconcile asks for reads it offline");
 
@@ -1766,7 +1766,7 @@ describe("a device's MQTT availability statement", () => {
 
     await settle();
 
-    camera.publishAvailability();
+    camera.noteMembershipChanged();
 
     assert.deepEqual(statements(mqtt, mac), ["online retained"], "the broker is away, so the online stands on it");
 

@@ -247,6 +247,13 @@ export function rtspUrl(channel: ProtectCameraChannelConfig, urlHost: string, rt
   return (secure ? "rtsps://" : "rtsp://") + formatUrlHost(urlHost) + ":" + rtspPort.toString() + "/" + channel.rtspAlias + (secure ? "?enableSrtp" : "");
 }
 
+// Whether a channel answers to a stream quality: its name, in upper case, is the quality's. This is the one rule by which every stream-quality option finds its
+// channel, and a channel Protect names otherwise answers to none of them.
+export function answersToQuality(channel: ProtectCameraChannelConfig, quality: string): boolean {
+
+  return channel.name.toUpperCase() === quality.toUpperCase();
+}
+
 // Whether a channel is the doorbell's secondary package-camera channel.
 export function isPackageChannel(channel: ProtectCameraChannelConfig): boolean {
 
@@ -304,10 +311,8 @@ export function selectChannelProfile(entries: readonly ChannelProfile[], request
 
     case "name": {
 
-      // Pin to the named channel, matched case-insensitively. We uppercase into a local const rather than mutating the request, so the selector stays pure.
-      const wanted = request.name.toUpperCase();
-
-      return entries.find((e) => e.channel.name.toUpperCase() === wanted) ?? null;
+      // Take the channel answering to the named quality.
+      return entries.find((e) => answersToQuality(e.channel, request.name)) ?? null;
     }
 
     case "size": {

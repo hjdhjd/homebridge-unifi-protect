@@ -25,7 +25,7 @@ import type { API, Logging } from "homebridge";
 import { APIEvent, FeatureOptions, FfmpegCodecs, HAPStatus, Perms, createMqttClient, execProcessFactory, livestreamProcessFactory, parseFfmpegVersionParts,
   recordingProcessFactory, rtpDemuxerFactory, streamingProcessFactory } from "homebridge-plugin-utils";
 import type { CapturingLog, TestHomebridgeApi, TestLogEntry } from "homebridge-plugin-utils/testing";
-import { Characteristic, Service, TestStateStore, makeProtectState, makeTestAccessory, makeTestApi } from "./testing.helpers.ts";
+import { Characteristic, REAL_TIER_STACK_SKIP, Service, TestStateStore, makeProtectState, makeTestAccessory, makeTestApi, makeTierHost } from "./testing.helpers.ts";
 import type { ProtectNvrConfig, ProtectNvrLiveviewConfig } from "unifi-protect";
 import { TestMqttClientFactory, assertNoUnhandledRejections, capturingLog, expectAt, hapStatus, settle, settlePastMqttEnd, settleUntil, triggerGet,
   triggerSet } from "homebridge-plugin-utils/testing";
@@ -71,14 +71,16 @@ function listedAgain(address: string): TestLogEntry {
  *
  * @param options              - The configured feature options the platform is constructed with.
  * @param controllers          - The configured controllers value, in whatever shape a hand edit could leave it, or absent for a configuration with none.
- * @param injected             - What a suite hands the platform as its fourth argument, passed only when a row names it, so the platform is otherwise built
- *                               with Homebridge's three.
- * @param injected.mqttFactory - The factory the platform's controllers build their MQTT clients through.
+ * @param injected             - What a row hands the platform beyond its configuration.
+ * @param injected.api         - The API double the platform is constructed over, a stand-in host's for a row that reads the host check, or a fresh one over the
+ *                               HAP-NodeJS every suite loads.
+ * @param injected.mqttFactory - The factory the platform's controllers build their MQTT clients through, handed as the fourth argument only when a row names it, so
+ *                               the platform is otherwise built with Homebridge's three.
  *
  * @returns The API double the platform was handed, the constructed platform, and the capturing log every line its construction logged lands on.
  */
-function buildPlatform(options: string[], controllers?: unknown, { mqttFactory }: { mqttFactory?: typeof createMqttClient } = {}):
-{ api: TestHomebridgeApi; log: CapturingLog; platform: ProtectPlatform } {
+function buildPlatform(options: string[], controllers?: unknown, { api = makeTestApi(), mqttFactory }: { api?: TestHomebridgeApi;
+  mqttFactory?: typeof createMqttClient; } = {}): { api: TestHomebridgeApi; log: CapturingLog; platform: ProtectPlatform } {
 
   const log = capturingLog();
   // Homebridge's own logger is a callable object carrying a method per level, and the plugin's debug router wraps it, so the double has to be one too, a callable over
@@ -87,7 +89,6 @@ function buildPlatform(options: string[], controllers?: unknown, { mqttFactory }
   const homebridgeLog = Object.assign((message: string, ...params: unknown[]): void => log.info(message, ...params), { debug: log.debug, error: log.error,
     info: log.info, log: log.info, success: log.info, warn: log.warn });
   const config: ProtectPlatformConfig = { controllers: controllers as ProtectPlatformConfig["controllers"], name: "UniFi Protect", options, platform: "UniFi Protect" };
-  const api = makeTestApi();
   const homebridgeArguments = [ homebridgeLog as unknown as Logging, config, api as unknown as API ] as const;
 
   return { api, log, platform: (mqttFactory === undefined) ? new ProtectPlatform(...homebridgeArguments) :
@@ -748,6 +749,58 @@ describe("the restore sweep", () => {
     assert.equal(legacyWrites, 1, "undisplaced");
   });
 
+  // HAP-NodeJS serves the camera-wide operating-mode service through no handler of its own, as it serves CameraOperatingMode, and a handler the sweep bound there would
+  // refuse HomeKit's write of Camera Active while the camera's owner reads unavailable. The service exists only where HAP-NodeJS carries the multi-tier camera stack.
+  test("a restored accessory carrying the camera-wide operating-mode service takes a write of HomeKit Camera Active while its owner reads unavailable",
+    { skip: REAL_TIER_STACK_SKIP }, async () => {
+
+      const { platform } = buildPlatform([]);
+      const accessory = makeTestAccessory("Restored Camera");
+      const active = accessory.addService(Service.CameraGlobalOperatingMode).getCharacteristic(Characteristic.HomeKitCameraActive);
+      const on = accessory.addService(new Service.Switch("Restored Switch")).getCharacteristic(Characteristic.On);
+
+      active.updateValue(1);
+      platform.configureAccessory(accessory);
+      platform.claimAccessory(accessory, { isAvailable: false });
+
+      await assert.doesNotReject(triggerSet(active, 0), "HomeKit Camera Active takes the write");
+
+      assert.equal(active.value, 0, "and HAP stores it");
+
+      await assert.rejects(triggerSet(on, false), hapStatus(HAPStatus.SERVICE_COMMUNICATION_FAILURE), "while a service no controller owns refuses for the owner");
+    });
+
+  // HAP-NodeJS serves the characteristics of every service the multi-tier camera stack's controller owns, and the sweep binds nothing there. Each name is listed here
+  // on its own rather than read from the sweep: a name the sweep misspells leaves its service refusing and fails the row.
+  test("a restored accessory carrying each of the multi-tier camera stack's services keeps every one out of the sweep while its owner reads unavailable",
+    { skip: REAL_TIER_STACK_SKIP }, async () => {
+
+      const { platform } = buildPlatform([]);
+      const accessory = makeTestAccessory("Restored Camera");
+      const names = [ "CameraBufferManagement", "CameraCapabilities", "CameraClientCertificateManagement", "CameraGlobalOperatingMode", "CameraKeyManagement",
+        "CameraMotionZones", "CameraMultiTierRTPStreamManagement", "CameraWebRTCStreamManagement" ] as const;
+      const services = names.map((name) => ({ name, service: accessory.addService(Service[name]) }));
+      const on = accessory.addService(new Service.Switch("Restored Switch")).getCharacteristic(Characteristic.On);
+
+      platform.configureAccessory(accessory);
+      platform.claimAccessory(accessory, { isAvailable: false });
+
+      for(const { name, service } of services) {
+
+        const readable = service.characteristics.filter((characteristic) => characteristic.props.perms.includes("pr" as never));
+
+        assert.ok(readable.length, name + " carries a characteristic HAP serves a read of");
+
+        for(const characteristic of readable) {
+
+          // eslint-disable-next-line no-await-in-loop -- Each read is its own assertion.
+          await assert.doesNotReject(triggerGet(characteristic), name + "'s " + characteristic.displayName + " stays out of the sweep");
+        }
+      }
+
+      await assert.rejects(triggerGet(on), hapStatus(HAPStatus.SERVICE_COMMUNICATION_FAILURE), "while a service no controller owns refuses for the owner");
+    });
+
   // The global Device option decides whether a controller logs in, and has no say over the sweep: a restored accessory no owner will ever claim refuses, and stays
   // registered, so turning the plugin back on finds it where the user left it.
   test("a globally disabled plugin's restored accessories refuse and stay registered", async (t) => {
@@ -767,5 +820,24 @@ describe("the restore sweep", () => {
 
     await assert.rejects(triggerGet(on), hapStatus(HAPStatus.SERVICE_COMMUNICATION_FAILURE), "the restored accessory refuses");
     assert.ok(platform.accessories.includes(accessory), "and stays registered");
+  });
+});
+
+// The platform reads whether the host's HAP-NodeJS carries the multi-tier camera stack once, at construction, from the HAP object Homebridge hands it, and every
+// camera decides its stack from that reading.
+describe("the platform's host check", () => {
+
+  test("a platform built over a host carrying the multi-tier camera stack reads the host check true and says so once, and one over the released HAP-NodeJS reads " +
+    "it false and says nothing", () => {
+
+    const carrying = buildPlatform([], undefined, { api: makeTierHost().api });
+    const released = buildPlatform([]);
+    const told = (log: CapturingLog): number => log.entries.filter((line) => (line.level === "info") &&
+      (line.message === "Homebridge supports native HomeKit streaming. HEVC cameras will use it.")).length;
+
+    assert.equal(carrying.platform.carriesTierStack, true, "the stand-in host carries the stack");
+    assert.equal(told(carrying.log), 1, "and the platform says once that native streaming is supported");
+    assert.equal(released.platform.carriesTierStack, false, "the released HAP-NodeJS does not");
+    assert.equal(told(released.log), 0, "and the platform says nothing of it");
   });
 });

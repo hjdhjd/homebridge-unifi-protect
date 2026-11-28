@@ -1303,11 +1303,15 @@ export class ProtectNvr {
       }
     }
 
-    // A device leaving the adopted set is no longer available, whether or not it is removed, and the observer that follows its own record skips a vanished one, so its
-    // statement is made here, ahead of the stability gate below.
-    for(const id of toRemove) {
+    /* Note every configured device of the category that the adopted set may have moved, ahead of the stability gate below, so a device leaving the set states itself
+     * unavailable whether or not it is removed. Every device of the category is noted rather than the departing alone: a device's own observers skip a vanished
+     * record, and a device that returns to the adopted set with its record present is in neither of this pass's lists. Nothing else tells a family that its adoption
+     * moved...the availability observer makes the MQTT statement alone, and only where MQTT is configured. A device the pass did not move restates what it last stated,
+     * which the statement's change gate keeps off the broker.
+     */
+    for(const device of this.devices(category)) {
 
-      this.getDeviceById(id)?.publishAvailability();
+      device.noteMembershipChanged();
     }
 
     // Mark for removal any configured device that has left the adopted set - but ONLY when the controller is stable (good for >= the window). During or right after a

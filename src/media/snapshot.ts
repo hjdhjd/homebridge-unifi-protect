@@ -4,11 +4,12 @@
  */
 import type { Clock, FfmpegEnding, FfmpegEndingVerdict, FfmpegOptions, HomebridgePluginLogging, Nullable } from "homebridge-plugin-utils";
 import { PROTECT_MAX_SOURCE_HEIGHT, PROTECT_MAX_SOURCE_WIDTH } from "../settings.ts";
-import { composeSignals, runWithAbort } from "homebridge-plugin-utils";
+import type { SnapshotRequest, SnapshotRequestCallback } from "homebridge";
+import { composeSignals, guardedDispatch, mqttTopic, runWithAbort } from "homebridge-plugin-utils";
 import type { ProtectCameraHost } from "./camera-host.ts";
 import type { SnapshotOptions } from "unifi-protect";
-import type { SnapshotRequest } from "homebridge";
 import { isPackageCameraContext } from "../types.ts";
+import { mqttTopics } from "../mqtt.ts";
 
 // Maximum age of a snapshot in seconds.
 const PROTECT_SNAPSHOT_CACHE_MAXAGE = 90;
@@ -37,28 +38,40 @@ const PROTECT_SNAPSHOT_HELD_IMAGE_WAIT = 1000;
 const PROTECT_SNAPSHOT_CROP_ALLOWANCE = 1000;
 
 // The tag for each source a snapshot can be answered from. The hedge reports its winner under the same tags, and the debug line names each source by its label.
-type SnapshotSourceTag = "api" | "cache" | "rtsp" | "timeshift";
+type SnapshotSourceTag = "api" | "cache" | "keyframe" | "rtsp";
 
 // The tags of the sources the hedge races, drawn from the tags above, so the hedge's attempts and its winner carry the tag every other answer does.
 type HedgedSourceTag = Extract<SnapshotSourceTag, "api" | "rtsp">;
 
-const SNAPSHOT_SOURCE_LABELS: Readonly<Record<SnapshotSourceTag, string>> = {
+// The label of each source the snapshot path names itself. The newest keyframe is named by the delegate that holds it, which knows what it comes from.
+const SNAPSHOT_SOURCE_LABELS: Readonly<Record<Exclude<SnapshotSourceTag, "keyframe">, string>> = {
 
   api: "Protect controller",
   cache: "cached snapshot",
-  rtsp: "RTSP stream",
-  timeshift: "timeshift buffer"
+  rtsp: "RTSP stream"
 };
 
-// A snapshot image and the tag of the source that answered with it.
-interface SnapshotAnswer {
+// The newest keyframe's image, with the label of what the keyframe came from. The label is the delegate's that held the keyframe, read as it hands the keyframe over,
+// since a rebuild can leave the camera on another delegate, or none, by the time FFmpeg has made the keyframe an image.
+interface KeyframeAnswer {
 
   image: Buffer;
-  readonly source: SnapshotSourceTag;
+  readonly label: string;
+  readonly source: "keyframe";
 }
 
+// The image of any other source, tagged with that source, which the snapshot path names itself.
+interface SourceAnswer {
+
+  image: Buffer;
+  readonly source: Exclude<SnapshotSourceTag, "keyframe">;
+}
+
+// A snapshot image and the source that answered with it.
+type SnapshotAnswer = KeyframeAnswer | SourceAnswer;
+
 // A source's image as an answer tagged with that source, or null when the source had no image to give.
-function answerFrom(source: SnapshotSourceTag, image: Nullable<Buffer>): Nullable<SnapshotAnswer> {
+function answerFrom(source: SourceAnswer["source"], image: Nullable<Buffer>): Nullable<SourceAnswer> {
 
   return image ? { image, source } : null;
 }
@@ -66,7 +79,7 @@ function answerFrom(source: SnapshotSourceTag, image: Nullable<Buffer>): Nullabl
 /**
  * The quiet answer to a failed FFmpeg process, handed as onFailed to a one-shot pipeline whose non-zero exit is routine rather than exceptional: it logs one debug
  * line in place of HBPU's error report of the command and its stderr, which would otherwise fill the log on every routine failure. A snapshot source is such a
- * pipeline: the timeshift and RTSP sources are tried in turn, so a miss simply falls through to the next source. The timeshift supervisor's hardware decoder check is
+ * pipeline: the keyframe and RTSP sources are tried in turn, so a miss simply falls through to the next source. The timeshift supervisor's hardware decoder check is
  * too: it reads only whether FFmpeg reports the decoder's refusal, which HBPU records whatever the exit. The separate crop pipeline keeps HBPU's report, since a crop
  * failure is genuinely noteworthy.
  *
@@ -144,7 +157,7 @@ export class ProtectSnapshot {
     // We request the snapshot to prioritize performance and quality of the image. The reason for this is that the Protect API constrains the quality level of snapshot
     // images and doesn't always produce them reliably. Fortunately, we have a few options. We retrieve snapshots by trying to use the following sources, in order:
     //
-    // - Timeshift buffer   eliminates querying the Protect controller and allows us to capture the highest quality image we can.
+    // - Newest keyframe    the delegate holds one from the stream it runs, which spares querying the Protect controller and gives us the highest quality image.
     // - RTSP stream        queries the Protect controller, but allows us to capture the highest quality image available.
     // - Protect API        requests a snapshot from the Protect controller. This is an error-prone task for the Protect controller and produces lower quality images.
     //                      It starts the moment RTSP declines, or beside a still-running RTSP attempt once the hedge delay has passed since the acquisition began.
@@ -158,13 +171,14 @@ export class ProtectSnapshot {
     // We run the whole acquisition under an abort signal so the timeout below actually cancels in-flight work - the controller snapshot request and every FFmpeg pipeline
     // receive the same signal and tear down the moment the deadline lapses, rather than leaking until they complete on their own.
     //
-    // The image travels with the tag of the source that answered, which decides whether it still needs the crop pass and is what the debug line below names.
+    // The image travels with the tag of the source that answered, which decides whether it still needs the crop pass, and the debug line below names that source, a
+    // keyframe's by the label its answer carries.
     const answer = await runWithAbort(async (signal): Promise<Nullable<SnapshotAnswer>> => {
 
-      // The budget's start, which the hedge delay and the grace cutoff are measured from, so the time the timeshift source spends counts against each.
+      // The budget's start, which the hedge delay and the grace cutoff are measured from, so the time the keyframe source spends counts against each.
       const startedAt = this.clock.now();
 
-      let snapAttempt = answerFrom("timeshift", await this.snapFromTimeshift(request, signal));
+      let snapAttempt: Nullable<SnapshotAnswer> = await this.snapFromKeyframe(request, signal);
 
       // No snapshot yet, let's try again.
       if(!snapAttempt) {
@@ -211,7 +225,7 @@ export class ProtectSnapshot {
       if(cachedSnapshot) {
 
         this.log.warn("Unable to retrieve a snapshot: using the most recent cached snapshot instead.");
-        this.logAnswer(request, "cache");
+        this.logAnswer(request, SNAPSHOT_SOURCE_LABELS.cache);
 
         return cachedSnapshot;
       }
@@ -221,38 +235,96 @@ export class ProtectSnapshot {
       return null;
     }
 
-    this.logAnswer(request, answer.source);
+    this.logAnswer(request, (answer.source === "keyframe") ? answer.label : SNAPSHOT_SOURCE_LABELS[answer.source]);
 
     return answer.image;
   }
 
-  // Note at debug the size a snapshot request asked for, or that it named none, and the source that answered it.
-  private logAnswer(request: SnapshotRequest | undefined, source: SnapshotSourceTag): void {
+  // Note at debug the size a snapshot request asked for, or that it named none, and the label of the source that answered it.
+  private logAnswer(request: SnapshotRequest | undefined, label: string): void {
 
-    this.log.debug("Snapshot request for %s answered from the %s.", request ? request.width.toString() + "x" + request.height.toString() : "any size",
-      SNAPSHOT_SOURCE_LABELS[source]);
+    this.log.debug("Snapshot request for %s answered from the %s.", request ? request.width.toString() + "x" + request.height.toString() : "any size", label);
   }
 
-  // Snapshots using the timeshift buffer as the source.
-  private async snapFromTimeshift(request: SnapshotRequest | undefined, signal: AbortSignal): Promise<Nullable<Buffer>> {
+  /* HomeKit's snapshot entry point, and the MQTT snapshot set's. HomeKit invokes a delegate's handler without awaiting the returned value, so the async work is routed
+   * through guardedDispatch: a fault never floats as an unhandled rejection, and when HomeKit supplied a callback it is answered exactly once (a fault before the
+   * answer is delivered to HomeKit through the callback itself). The callback is optional here - an internal MQTT-only snapshot omits it - so we take the callback
+   * overload when it is present and the callback-less overload when it is not.
+   */
+  public handleRequest(request?: SnapshotRequest, callback?: SnapshotRequestCallback): void {
+
+    if(callback) {
+
+      guardedDispatch({ callback, handler: (answer) => this.answerRequest(request, answer), label: "snapshot request", log: this.log });
+
+      return;
+    }
+
+    guardedDispatch({ handler: () => this.answerRequest(request), label: "snapshot request", log: this.log });
+  }
+
+  // Acquire a snapshot and publish it to MQTT, for a caller that answers HomeKit itself with what this returns. It answers null when no source has an image to give.
+  public async acquireAndPublish(request?: SnapshotRequest): Promise<Nullable<Buffer>> {
+
+    const snapshot = await this.getSnapshot(request);
+
+    if(snapshot) {
+
+      this.publish(snapshot);
+    }
+
+    return snapshot;
+  }
+
+  // Acquire a snapshot, answer the supplied callback (when HomeKit provided one) with the image or a retrieval failure, then publish the snapshot to MQTT.
+  private async answerRequest(request?: SnapshotRequest, answer?: SnapshotRequestCallback): Promise<void> {
+
+    const snapshot = await this.getSnapshot(request);
+
+    // No snapshot was returned - we're done here.
+    if(!snapshot) {
+
+      answer?.(new Error(this.protectCamera.accessoryName + ": Unable to retrieve a snapshot"));
+
+      return;
+    }
+
+    // Return the image to HomeKit.
+    answer?.(undefined, snapshot);
+
+    this.publish(snapshot);
+  }
+
+  // Publish a snapshot as a data URL to MQTT, if configured. Every snapshot we take is published, whether HomeKit or MQTT asked for it.
+  private publish(snapshot: Buffer): void {
+
+    this.protectCamera.nvr.mqtt?.publishGuarded(mqttTopic(this.protectCamera.mac, mqttTopics.snapshot.topic), "data:image/jpeg;base64," + snapshot.toString("base64"));
+  }
+
+  // Snapshots using the delegate's newest keyframe as the source, answered with the label of what the keyframe came from.
+  private async snapFromKeyframe(request: SnapshotRequest | undefined, signal: AbortSignal): Promise<Nullable<KeyframeAnswer>> {
+
+    const stream = this.protectCamera.stream;
 
     // If we aren't generating high resolution snapshots, we're done.
-    if(!this.protectCamera.stream || !this.protectCamera.hints.highResSnapshots) {
+    if(!stream || !this.protectCamera.hints.highResSnapshots) {
 
       return null;
     }
 
-    // Ask the buffer for its freshness-aware answer, then serve ONLY fresh content. A stale or empty buffer declines here so acquisition falls through to the RTSP/API
-    // sources and caches nothing from the buffer - a stalled buffer must never serve, and then cache, a frozen image. There is no reconcile kick on a decline: the
-    // supervisor's identity-keyed already-running check makes a same-lens kick a no-op, and recovering a stalled subscription is the pool's media watchdog's job.
-    const source = this.protectCamera.stream.timeshift?.buffer.snapshotSource();
+    // Ask the delegate for its newest keyframe, a freshness-aware answer, then serve ONLY fresh content. A stale or empty answer declines here so acquisition falls
+    // through to the RTSP/API sources and caches nothing from it - a stalled stream must never serve, and then cache, a frozen image. There is no reconcile kick on a
+    // decline: the supervisor's identity-keyed already-running check makes a same-lens kick a no-op, and recovering a stalled subscription is the pool's media
+    // watchdog's job. The label of what the keyframe came from is read from the same delegate in the same turn, and it travels with the answer past the FFmpeg run.
+    const source = stream.latestKeyframe();
+    const label = stream.keyframeSource;
 
-    if(source?.kind !== "fresh") {
+    if(source.kind !== "fresh") {
 
-      // A stale buffer is worth a debug line; an empty buffer declines silently, since there is no staleness to claim.
-      if(source?.kind === "stale") {
+      // A stale keyframe is worth a debug line, naming what it comes from; an empty answer declines silently, since there is no staleness to claim.
+      if(source.kind === "stale") {
 
-        this.log.debug("The timeshift buffer is stale; using another snapshot source for this request.");
+        this.log.debug("The " + label + " is stale; using another snapshot source for this request.");
       }
 
       return null;
@@ -272,7 +344,9 @@ export class ProtectSnapshot {
       "-i", "pipe:0"
     ];
 
-    return this.snapFromFfmpeg(ffmpegOptions, signal, request, source.data);
+    const image = await this.snapFromFfmpeg(ffmpegOptions, signal, request, source.data);
+
+    return image ? { image, label, source: "keyframe" } : null;
   }
 
   // Snapshots using the Protect RTSP endpoints as the source.
@@ -296,14 +370,15 @@ export class ProtectSnapshot {
     //
     // -avioflags direct          Tell FFmpeg to minimize buffering to reduce latency for more realtime processing.
     // -r fps                     Set the input frame rate for the video stream.
-    // -probesize number          How many bytes should be analyzed for stream information.
+    // -probesize number          How many bytes should be analyzed for stream information, the delegate's self-tuned value where it tunes one and the camera's
+    //                            configured value otherwise.
     // -rtsp_transport tcp        Tell the RTSP stream handler that we're looking for a TCP connection.
     // -i channelProfile.url           RTSPS URL to get our input stream from.
     const ffmpegOptions = [
 
       "-avioflags", "direct",
       "-r", channelProfile.channel.fps.toString(),
-      "-probesize", this.protectCamera.stream.probesize.toString(),
+      "-probesize", (this.protectCamera.stream.probesize ?? this.protectCamera.hints.probesize).toString(),
       "-rtsp_transport", "tcp",
       "-i", channelProfile.url
     ];
@@ -383,7 +458,7 @@ export class ProtectSnapshot {
     }
 
     // Run FFmpeg once through the platform's exec process factory. The composed signal ties this pipeline's lifetime to the acquisition deadline, so a timeout kills
-    // the child rather than leaving it running. When we have a timeshift buffer it is fed as canned stdin; the RTSP source reads from its input URL and supplies no
+    // the child rather than leaving it running. When we have a keyframe it is fed as canned stdin; the RTSP source reads from its input URL and supplies no
     // stdin.
     const ffmpeg = this.protectCamera.platform.execProcessFactory.create(this.protectCamera.stream.ffmpegOptions, { args: commandLineOptions,
       onFailed: quietOnFailed(this.log), signal, stdin: buffer });
@@ -542,7 +617,7 @@ export function snapshotFilterArgs({ cropping, ffmpegOptions, request }: { cropp
 /**
  * Run an RTSP snapshot attempt with a delayed controller-API attempt hedged beside it, and answer with the best image the acquisition budget allows.
  *
- * RTSP starts at once and runs alone until the hedge delay has passed, measured from the acquisition's start rather than from RTSP's, so the time the timeshift source
+ * RTSP starts at once and runs alone until the hedge delay has passed, measured from the acquisition's start rather than from RTSP's, so the time the keyframe source
  * already spent counts. If RTSP is still running then, the controller-API attempt starts beside it, and RTSP declining before that point starts the API attempt at once
  * instead. The first image to arrive wins, with one preference for RTSP's higher-quality image: an API image that arrives while RTSP is still running is held for at
  * most the held-image wait, measured from the moment it arrived, and never past the cutoff the caller computes with snapshotCutoff. RTSP answering with an image

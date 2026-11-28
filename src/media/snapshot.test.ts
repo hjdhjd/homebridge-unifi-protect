@@ -3,7 +3,8 @@
  * snapshot.test.ts: Behavior coverage of ProtectSnapshot's multi-source acquisition: the timeshift-freshness branch (finding #5), the package-camera ordering, the cache
  * window, the hedge that runs a slow RTSP attempt beside a delayed controller-API attempt, the video filter chain an FFmpeg snapshot runs, the quiet answer its
  * FFmpeg source hands a failed process, and the FFmpeg runs themselves: the command each FFmpeg source and the crop pass hand FFmpeg, and what a clean exit, a failed
- * exit and a spawn failure each answer.
+ * exit and a spawn failure each answer. It also reads the debug line that names an answer's source, a keyframe's through a delegate rebuild among them, and HomeKit's
+ * snapshot entry point on a real delegate: its callback and the image it publishes over MQTT.
  *
  * The acquisition chain tries the timeshift buffer first, then RTSP with the controller command hedged beside it once RTSP runs long, then the cache. The hedge's
  * timing and abort rules are driven directly through the exported hedgeSnapshotAttempts on the host's TestClock, with each attempt a controllable double, so a row
@@ -31,6 +32,8 @@ import { TestStreamingDelegate, makeTimeshiftSupervisorDouble } from "../testing
 import { after, describe, test } from "node:test";
 import { endPendingProcesses, makeChannelProfile, makeTestCameraHost } from "./testing.helpers.ts";
 import type { ChannelProfile } from "./resolution.ts";
+import { ProtectStreamingDelegate } from "./stream.ts";
+import type { SnapshotRequestCallback } from "homebridge";
 import type { SnapshotSource } from "./timeshift.ts";
 import type { StreamingDelegate } from "./stream-delegate.ts";
 import type { TestCameraHost } from "./testing.helpers.ts";
@@ -931,5 +934,99 @@ describe("ProtectSnapshot's FFmpeg runs - the command, the input and what each e
     assert.ok((await answered(acquisition))?.equals(CONTROLLER_IMAGE), "the empty output is no image, so the acquisition moved on to the controller's image");
 
     await endPendingProcesses([rig.exec]);
+  });
+});
+
+// The debug line an answer leaves names its source by the label the answer carries: a keyframe's as the delegate that held it named it, read before the FFmpeg run
+// turns it into an image, so a camera that stands on no delegate by the time FFmpeg answers still has its keyframe's source named, and every other source by its own.
+describe("ProtectSnapshot's answer label for a keyframe and for the RTSP stream", () => {
+
+  test("a fresh keyframe's answer names its delegate's keyframe source, and still names it when the camera has lost its delegate by the time FFmpeg answers",
+    async () => {
+
+      const steady = arrangeFfmpegSnapshot({ fresh: true });
+      const steadyAcquisition = acquire(steady);
+      const steadyRun = await runAt(steady, 0, "the keyframe's FFmpeg run");
+
+      steadyRun.process.writeStdout(FFMPEG_IMAGE);
+      steadyRun.process.exit({ exitCode: 0, exitSignal: null });
+
+      assert.ok((await answered(steadyAcquisition))?.equals(FFMPEG_IMAGE), "the keyframe answers the request");
+      assert.equal(logCount(steady.logEntries, "debug", "Snapshot request for any size answered from the timeshift buffer."), 1,
+        "the answer names the delegate's keyframe source");
+
+      const rebuilt = arrangeFfmpegSnapshot({ fresh: true });
+      const rebuiltAcquisition = acquire(rebuilt);
+      const rebuiltRun = await runAt(rebuilt, 0, "the keyframe's FFmpeg run");
+
+      // A rebuild of the camera's delegate lands while FFmpeg runs, leaving the camera on no delegate when the image comes back.
+      rebuilt.host.stream = undefined;
+      rebuiltRun.process.writeStdout(FFMPEG_IMAGE);
+      rebuiltRun.process.exit({ exitCode: 0, exitSignal: null });
+
+      assert.ok((await answered(rebuiltAcquisition))?.equals(FFMPEG_IMAGE), "the keyframe answers the request through the rebuild");
+      assert.equal(logCount(rebuilt.logEntries, "debug", "Snapshot request for any size answered from the timeshift buffer."), 1,
+        "and the answer still names the keyframe's source");
+
+      await endPendingProcesses([ steady.exec, rebuilt.exec ]);
+    });
+
+  test("an RTSP answer names the RTSP stream", async () => {
+
+    const rig = arrangeFfmpegSnapshot({ rtsp: true });
+    const acquisition = acquire(rig);
+    const run = await runAt(rig, 0, "the RTSP source's FFmpeg run");
+
+    run.process.writeStdout(FFMPEG_IMAGE);
+    run.process.exit({ exitCode: 0, exitSignal: null });
+
+    assert.ok((await answered(acquisition))?.equals(FFMPEG_IMAGE), "the RTSP stream answers the request");
+    assert.equal(logCount(rig.logEntries, "debug", "Snapshot request for any size answered from the RTSP stream."), 1, "and the answer names the RTSP stream");
+
+    await endPendingProcesses([rig.exec]);
+  });
+});
+
+// HomeKit's snapshot entry point on the single-tier camera stack's delegate, over a camera host with the recording MQTT double, whose controller answers the stub's
+// invented image: HomeKit's callback takes the image or the failure, and every image is published on the camera's snapshot topic, whoever asked for it.
+describe("the snapshot request a delegate answers (handleSnapshotRequest)", () => {
+
+  test("a request answers its callback with the image and publishes it on the camera's snapshot topic, a request with no image answers the failure, and a request " +
+    "without a callback publishes the same way", async () => {
+
+    const { controller, host, mqtt } = makeTestCameraHost({ mqtt: true });
+
+    controllers.push(controller);
+    assert.ok(mqtt, "the vacuity guard: the camera host stands the recording MQTT double");
+
+    const delegate = new ProtectStreamingDelegate(host, [[ 1920, 1080, 30 ]]);
+    const published = (): unknown[] => mqtt.publishedTo(host.mac + "/snapshot").map(({ payload }) => payload);
+    const image = "data:image/jpeg;base64," + host.snapshotResult.toString("base64");
+    const answers: { error: unknown; snapshot: unknown }[] = [];
+    const callback: SnapshotRequestCallback = (error, snapshot): void => void answers.push({ error, snapshot });
+
+    delegate.handleSnapshotRequest({ height: 360, width: 640 }, callback);
+    await settle();
+
+    assert.deepEqual([...answers], [{ error: undefined, snapshot: host.snapshotResult }], "HomeKit's callback takes the image");
+    assert.deepEqual(published(), [image], "and the image is published on the camera's snapshot topic");
+
+    delegate.handleSnapshotRequest();
+    await settle();
+
+    assert.deepEqual(published(), [ image, image ], "a request without a callback publishes its image the same way");
+
+    host.isReachable = false;
+    delegate.handleSnapshotRequest({ height: 360, width: 640 }, callback);
+    await settle();
+
+    const failure = answers[1]?.error;
+
+    assert.equal(answers.length, 2, "a request with no image answers its callback once");
+    assert.ok(failure instanceof Error, "with an error");
+    assert.equal(failure.message, "Test Camera: Unable to retrieve a snapshot", "naming the failure");
+    assert.equal(published().length, 2, "and publishes nothing");
+
+    delegate.shutdown();
   });
 });

@@ -888,8 +888,9 @@ export abstract class ProtectDevice<D extends ProtectProjectionMap[DeviceCollect
   }
 
   // The device half of availability: whether this device's record says it is here, adopted by this controller and connected to it. An absent record, a device lingering
-  // in the removal grace, reads false. A family whose record reports no connection fact worth reading overrides this.
-  protected get recordAvailable(): boolean {
+  // in the removal grace, reads false. A family whose record reports no connection fact worth reading overrides this. Public because a camera on HAP-NodeJS's
+  // multi-tier camera stack states its source from this half alone, apart from the controller's.
+  public get recordAvailable(): boolean {
 
     return this.fromRecord(isDeviceAdopted, false) && this.isOnline;
   }
@@ -1040,6 +1041,13 @@ export abstract class ProtectDevice<D extends ProtectProjectionMap[DeviceCollect
     this.publishAvailability();
   }
 
+  // Pushed by the controller's membership reconcile at each pass over this device's category, the one reader of a change to the adopted set. Whether this controller
+  // adopts the device is part of what its record says of its availability, so the statement is made again here, and a family with more that depends on it extends this.
+  public noteMembershipChanged(): void {
+
+    this.publishAvailability();
+  }
+
   /* Keep this device's availability statement standing on the broker wherever the controller's MQTT is enabled, an MQTT that is not costing nothing at all.
    *
    * Each broker session restates it, since the client forgets what each topic last delivered when a session starts. This registers on the client directly rather than
@@ -1080,9 +1088,9 @@ export abstract class ProtectDevice<D extends ProtectProjectionMap[DeviceCollect
   /* State this device's availability on its own topic, read from the verdict every handler's refusal reads, so what HomeKit is shown and what the broker holds cannot
    * disagree. It is retained, so a subscriber attaching mid-session reads the last statement, and it composes with the plugin-level statement the client makes: a device
    * is available only when both read online. It is change-gated because more than one path restates it, so one that leaves the verdict where it stood publishes nothing.
-   * Public because the controller states a device leaving its adopted set, whose record the device's own observer can no longer read.
+   * The controller's walks reach it through noteConnectionChanged and noteMembershipChanged.
    */
-  public publishAvailability(): void {
+  protected publishAvailability(): void {
 
     const availability: MqttAvailabilityPayload = this.isAvailable ? MQTT_AVAILABILITY_ONLINE : MQTT_AVAILABILITY_OFFLINE;
 

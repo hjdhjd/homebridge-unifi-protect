@@ -25,27 +25,71 @@
  */
 import { AudioRecordingCodecType, AudioRecordingSamplerate, ChangeReason, H264Level, H264Profile, MediaContainerType, SRTPCryptoSuites,
   VideoCodecType } from "homebridge-plugin-utils";
-import type { CameraController, CameraControllerOptions, CharacteristicValue, Controller, ControllerServiceMap, Resolution, WithUUID } from "homebridge";
+import type { CameraController, CameraControllerOptions, CharacteristicValue, Controller, ControllerServiceMap, HAP, Resolution, WithUUID } from "homebridge";
+import type { CameraControllerCapabilitiesOptions, CameraKeyframe, CameraLiveView, CameraProblem, CameraRecordingEnd, CameraRecordingStart, CameraSourceState,
+  OperatingModeChange, TalkbackSink, Talker, TierStream, TierStreamStatistics } from "@homebridge/hap-nodejs";
 import type { ControllerIdentity, StreamingDelegate, StreamingDelegateFactory } from "./media/stream-delegate.ts";
 import type { DeepPartial, DeviceSelectors, ProtectCameraConfig, ProtectChimeConfig, ProtectFobConfig, ProtectLightConfig, ProtectNvrBootstrap, ProtectNvrConfig,
   ProtectNvrLiveviewConfig, ProtectRelayConfig, ProtectRingtoneConfig, ProtectSensorConfig, ProtectState, ProtectStateRecord, ProtectViewerConfig, StateModelKey,
   StateStore } from "unifi-protect";
 import type { ProtectAccessory, ProtectAccessoryContext } from "./types.ts";
-import type { TestLogEntry, TestPlatformAccessory } from "homebridge-plugin-utils/testing";
+import type { TestHomebridgeApi, TestLogEntry, TestPlatformAccessory } from "homebridge-plugin-utils/testing";
 import { formatLogEntry, loadHomebridge, watchServerWarnings } from "homebridge-plugin-utils/testing";
 import type { AdvertisedStreams } from "./devices/cameras/camera.ts";
 import type { ChannelProfile } from "./media/resolution.ts";
+import { EventEmitter } from "node:events";
 import type { Nullable } from "homebridge-plugin-utils";
 import type { ProtectCameraHost } from "./media/camera-host.ts";
 import type { SnapshotSource } from "./media/timeshift.ts";
+import { carriesTierStack } from "./media/stream-tier-policy.ts";
 import { controllerIdentityOf } from "./media/stream-delegate.ts";
 import { createStateStore } from "unifi-protect";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { registerHooks } from "node:module";
+
+/* The local run. Where HBUP_TEST_HAP_NODEJS names a built HAP-NodeJS checkout, every load of HAP-NodeJS resolves to that checkout, Homebridge's own among them, and the
+ * suites run against a HAP-NodeJS that carries the multi-tier camera stack in place of the released one this repository installs. The resolve hook is registered here,
+ * ahead of the runtime's load below, which is the first load of HAP-NodeJS in a test process, since every other module reaches HAP-NodeJS for its types alone. CI
+ * never sets the variable.
+ */
+const LOCAL_HAP_NODEJS = process.env["HBUP_TEST_HAP_NODEJS"];
+const HAP_NODEJS = "@homebridge/hap-nodejs";
+
+if(LOCAL_HAP_NODEJS) {
+
+  registerHooks({
+
+    resolve: (specifier, context, nextResolve) => {
+
+      if((specifier !== HAP_NODEJS) && !specifier.startsWith(HAP_NODEJS + "/")) {
+
+        return nextResolve(specifier, context);
+      }
+
+      return { shortCircuit: true, url: pathToFileURL(join(LOCAL_HAP_NODEJS, specifier.slice(HAP_NODEJS.length) || "dist/index.js")).href };
+    }
+  });
+}
 
 /**
  * The Homebridge runtime every suite runs on: the hap-nodejs copy and the PlatformAccessory class Homebridge loads from this repository's tree, resolved once for the
  * whole process. The NVR and media helpers build their API doubles over this same runtime, so every accessory a suite meets shares one HAP.
  */
 export const runtime = await loadHomebridge(import.meta.url);
+
+// The local run's HAP-NodeJS carries the multi-tier camera stack, which is the point of naming it, and a run whose copy does not ends here: a row that needs the real
+// stack skips wherever the stack is absent, and the check keeps that skip from reading as coverage.
+if(LOCAL_HAP_NODEJS && !carriesTierStack(runtime.hap)) {
+
+  throw new Error("The HAP-NodeJS checkout at " + LOCAL_HAP_NODEJS + " does not carry the multi-tier camera stack.");
+}
+
+/**
+ * The reason a row that needs HAP-NodeJS's real multi-tier camera stack skips, or `false` where the HAP-NodeJS every suite loads carries it, as the local run's does.
+ */
+export const REAL_TIER_STACK_SKIP: false | string = carriesTierStack(runtime.hap) ? false :
+  "This row needs a HAP-NodeJS that carries the multi-tier camera stack, which the local run loads.";
 
 /**
  * The builder of every Homebridge API double the suites build, each over the runtime above and checked after every test for a warning or an error Homebridge's server
@@ -220,10 +264,13 @@ export function controllerEvents(accessory: ProtectAccessory): readonly Controll
   return controllerLog(accessory);
 }
 
-// HAP's camera controller option fields, which its declaration marks private and its own methods read at runtime: what the controller was constructed with.
+// HAP's camera controller option fields, which its declaration marks private and its own methods read at runtime: what the controller was constructed with. A
+// HAP-NodeJS that carries the multi-tier camera stack keeps the streaming delegate of a camera without it in the object under `legacy`, the field it names it with, and
+// a released one keeps it at the top.
 interface CameraControllerFields {
 
-  readonly delegate: CameraControllerOptions["delegate"];
+  readonly delegate?: CameraControllerOptions["delegate"];
+  readonly legacy?: { readonly delegate: CameraControllerOptions["delegate"] };
   readonly recording?: CameraControllerOptions["recording"];
   readonly sensorOptions?: CameraControllerOptions["sensors"];
 }
@@ -241,7 +288,7 @@ export function cameraControllerOptions(controller: CameraController): Pick<Came
 
   const fields = controller as unknown as CameraControllerFields;
 
-  return { delegate: fields.delegate, recording: fields.recording, sensors: fields.sensorOptions };
+  return { delegate: fields.delegate ?? fields.legacy?.delegate, recording: fields.recording, sensors: fields.sensorOptions };
 }
 
 /* A thin facade over unifi-protect's real state store. This double owns no observe, queue, dedup, or reduction mechanics of its own: it constructs the genuine
@@ -784,6 +831,27 @@ export class TestStreamingDelegate implements StreamingDelegate {
     // Nothing to do - the stub takes no snapshots.
   }
 
+  // Whether recording is switched on, answered from the recording-delegate double a row installs on hksv, as production's delegate answers from its own.
+  public get isRecordingEnabled(): boolean {
+
+    return this.hksv?.isRecording ?? false;
+  }
+
+  // Whether a recording is being sent, answered from the recording-delegate double a row installs on hksv, as production's delegate answers from its own.
+  public get isRecordingTransmitting(): boolean {
+
+    return this.hksv?.isTransmitting ?? false;
+  }
+
+  // What the newest keyframe comes from, named as production's delegate names its standing buffer.
+  public readonly keyframeSource = "timeshift buffer";
+
+  // The newest keyframe, answered from the supervisor double's buffer a row steers, as production's delegate answers from its standing buffer.
+  public latestKeyframe(): SnapshotSource {
+
+    return this.timeshift?.buffer.snapshotSource() ?? { kind: "empty" };
+  }
+
   public resetProbesizeOverride(): void {
 
     // Nothing to reset - the stub holds no probesize override state, so the call is recorded and nothing else happens.
@@ -854,7 +922,21 @@ export class TestStreamingDelegateFactory implements StreamingDelegateFactory {
   // default, since the stand-in builds no services and a row reading the controller log reads the stand-in's. Set it before construction.
   public realControllers = false;
 
+  // The factory each create hands its call to in place of the stub, for a row that reads the delegate production builds for a camera, the single-tier camera stack's
+  // delegate or the tier delegate. Unset by default. Each delegate it builds is kept in order, and a create it throws from records nothing. Set it before construction.
+  public production: Nullable<StreamingDelegateFactory> = null;
+  public readonly productionDelegates: StreamingDelegate[] = [];
+
   public create(camera: ProtectCameraHost, derived: AdvertisedStreams): StreamingDelegate {
+
+    if(this.production) {
+
+      const built = this.production.create(camera, derived);
+
+      this.productionDelegates.push(built);
+
+      return built;
+    }
 
     // Capture the camera's controller identity through the same derivation production's ProtectStreamingDelegate reads at its own construction. This makes a
     // construction whose capabilities are present yield a delegate already built for the current identity, so the capability reconcile's staleness check is a no-op
@@ -876,4 +958,626 @@ export class TestStreamingDelegateFactory implements StreamingDelegateFactory {
 
     return delegate;
   }
+}
+
+// The multi-tier camera stack's stand-in.
+
+/* One tier's stream as a stand-in controller hands it to the tier delegate when a row raises the tier's demand. It records what the delegate writes, the
+ * discontinuities it marks and the reasons it fails the stream with, and it holds what the demand registers on it. The demand's end calls every registration in that
+ * one call, the last first and none awaited, and a registration made after the end is released on a later microtask, as HAP-NodeJS's HandleScope releases a demand's
+ * scope. A cleanup that needs an earlier one to have finished fails here as it would there. A failure ends the demand on a later microtask, as HAP-NodeJS ends a
+ * failed demand once its sessions let go of it, and from the failure on the stream ignores what the delegate writes, as HAP-NodeJS's TierDemand write and
+ * discontinuity do once the demand fails or ends, a chunk written then counted rather than recorded.
+ */
+export class TestTierStream implements TierStream {
+
+  // What the delegate wrote to the stream while the demand stood, in order: each chunk, and each discontinuity it marked ahead of the chunk after it.
+  public readonly events: ({ data: Buffer; kind: "write" } | { kind: "discontinuity" })[] = [];
+
+  // Each reason the delegate failed the stream with.
+  public readonly failures: string[] = [];
+
+  // Whether the demand has ended, its registrations released.
+  public released = false;
+  public readonly tier: TierStream["tier"];
+
+  // The chunks the delegate wrote once the stream had failed or the demand had ended, which HAP-NodeJS ignores alike.
+  public writesAfterRelease = 0;
+
+  // What the demand registered on the stream, each called as the demand ends.
+  readonly #scope: (() => unknown)[] = [];
+
+  public constructor(tier: TierStream["tier"]) {
+
+    this.tier = tier;
+  }
+
+  // Whether the stream still takes what the delegate writes: it has neither failed nor ended.
+  get #feeds(): boolean {
+
+    return !this.released && (this.failures.length === 0);
+  }
+
+  public defer(release: () => unknown): void {
+
+    if(this.released) {
+
+      queueMicrotask(() => void release());
+
+      return;
+    }
+
+    this.#scope.push(release);
+  }
+
+  public discontinuity(): void {
+
+    if(this.#feeds) {
+
+      this.events.push({ kind: "discontinuity" });
+    }
+  }
+
+  public fail(reason: string): void {
+
+    this.failures.push(reason);
+    queueMicrotask(() => this.release());
+  }
+
+  // End the demand, calling what it registered with the last registration first and none awaited. A repeat finds the demand ended and releases nothing.
+  public release(): void {
+
+    if(this.released) {
+
+      return;
+    }
+
+    this.released = true;
+
+    for(const release of this.#scope.toReversed()) {
+
+      void release();
+    }
+  }
+
+  // The delegate reads no statistics, and the stand-in keeps none.
+  public statistics(): TierStreamStatistics {
+
+    return { bytes: 0, consumers: 0, drops: 0, packets: 0 };
+  }
+
+  public use<T extends AsyncDisposable | Disposable | null | undefined>(value: T): T {
+
+    const resource: AsyncDisposable | Disposable | null | undefined = value;
+
+    if(resource) {
+
+      this.defer(async () => (Symbol.asyncDispose in resource) ? resource[Symbol.asyncDispose]() : resource[Symbol.dispose]());
+    }
+
+    return value;
+  }
+
+  public write(chunk: Buffer): void {
+
+    if(!this.#feeds) {
+
+      this.writesAfterRelease++;
+
+      return;
+    }
+
+    this.events.push({ data: chunk, kind: "write" });
+  }
+}
+
+/* One talker as a stand-in controller hands it to the tier delegate when a row starts a talk, or as a row builds one to drive a talk directly. It carries the
+ * sensor's UUID and holds what is registered on it, released at the talker's end with the last registration first and none awaited, as HAP-NodeJS's talker releases
+ * its scope, and a registration made after that end is released on a later microtask. A row writes the talker's packets through it to the sink the talker was
+ * answered, as HAP-NodeJS writes each one, until the talker's end.
+ */
+export class TestTalker implements Talker {
+
+  // Whether the talker has ended, its registrations released.
+  public released = false;
+  public readonly sensorUUID: string;
+
+  // The sink the talker's packets are written to, which the answer to the talker's start sets. None for a talker that was declined, or that has ended.
+  public sink: Nullable<TalkbackSink> = null;
+
+  // What was registered on the talker, each run as the talker ends.
+  readonly #scope: (() => unknown)[] = [];
+
+  public constructor(sensorUUID: string) {
+
+    this.sensorUUID = sensorUUID;
+  }
+
+  public defer(release: () => unknown): void {
+
+    if(this.released) {
+
+      queueMicrotask(() => void release());
+
+      return;
+    }
+
+    this.#scope.push(release);
+  }
+
+  // End the talker, releasing what was registered on it with the last registration first and none awaited. A repeat finds the talker ended and releases nothing.
+  public release(): void {
+
+    if(this.released) {
+
+      return;
+    }
+
+    this.released = true;
+    this.sink = null;
+
+    for(const release of this.#scope.toReversed()) {
+
+      void release();
+    }
+  }
+
+  public use<T extends AsyncDisposable | Disposable | null | undefined>(value: T): T {
+
+    const resource: AsyncDisposable | Disposable | null | undefined = value;
+
+    if(resource) {
+
+      this.defer(async () => (Symbol.asyncDispose in resource) ? resource[Symbol.asyncDispose]() : resource[Symbol.dispose]());
+    }
+
+    return value;
+  }
+
+  // Write one of the talker's packets to its sink, as HAP-NodeJS writes each one. A talker that was declined, or that has ended, writes nothing.
+  public write(packet: Buffer): void {
+
+    this.sink?.write(packet);
+  }
+}
+
+// The payload type HAP-NodeJS names TALKBACK_PAYLOAD_TYPE, written as its number, since the released HAP-NodeJS every suite loads carries no such export.
+const TALKBACK_PAYLOAD_TYPE_NUMBER = 110;
+
+// An invented Opus packet: a table of contents byte naming one 20 millisecond frame, and two invented bytes of that frame.
+const INVENTED_OPUS_PACKET = Buffer.from([ 0x78, 0xa5, 0x5a ]);
+
+/**
+ * Build one talkback packet as HAP-NodeJS writes it to a talker's sink: a plain RTP packet of version 2, carrying the payload type of the sensor's audio, an invented
+ * sequence number and SSRC, the timestamp a row gives and an invented Opus payload unless a row gives its own.
+ *
+ * @param options           - The packet's contents.
+ * @param options.payload   - The packet's payload. Defaults to an invented 20 millisecond Opus packet.
+ * @param options.timestamp - The packet's RTP timestamp.
+ *
+ * @returns The packet.
+ */
+export function talkbackPacket({ payload = INVENTED_OPUS_PACKET, timestamp }: { payload?: Buffer; timestamp: number }): Buffer {
+
+  const header = Buffer.alloc(12);
+
+  header.writeUInt8(0x80, 0);
+  header.writeUInt8(TALKBACK_PAYLOAD_TYPE_NUMBER, 1);
+  header.writeUInt16BE(1, 2);
+  header.writeUInt32BE(timestamp, 4);
+  header.writeUInt32BE(0x11223344, 8);
+
+  return Buffer.concat([ header, payload ]);
+}
+
+// A live view as a row raises one, which the stand-in controller names with its sensor.
+export type TestLiveView = { sessionIdentifier: string } & ({ tierId: number; where: "home" } | { where: "away" });
+
+// The words HAP-NodeJS's camera controller takes as a source state. It throws a TypeError for any other.
+const TIER_SOURCE_STATES: readonly CameraSourceState[] = [ "available", "recovering", "away" ];
+
+// The settings the stand-in controller stands for at a factory reset, recording, the status light and night vision, each at HAP-NodeJS's default for it and in the
+// order HAP-NodeJS's operating-mode policy writes them.
+const TIER_RESET_CHANGES: readonly Pick<OperatingModeChange, "field" | "value">[] = [ { field: "recordingActive", value: false },
+  { field: "operatingModeIndicator", value: true }, { field: "nightVision", value: false } ];
+
+/**
+ * The stand-in for HAP-NodeJS's camera controller on the multi-tier camera stack, the class a stand-in host carries as its `CameraController`. It keeps the options
+ * it was built with, records each source state stated to it, answers the keyframe and the recording switch a row sets, answers whether HAP-NodeJS would publish the
+ * camera's Speaker, and lets a row raise what HAP-NodeJS raises: a tier's demand, a snapshot, a recording, a live view, an operating-mode change and a talker. It holds
+ * each recording and live view a row starts until its end, and it ends each, and releases each stream it handed out, as the camera leaves service, its source stated
+ * away or its accessory unpublished, as HAP-NodeJS does. HAP's accessory configures and removes it as a controller, resetting it as it removes it, and it builds no
+ * services. Built from the options of a camera without the stack, it keeps them under `legacy`, the field HAP-NodeJS keeps them in. Built for the stack, its
+ * construction throws the refusal a row sets on its host, and throws without a motion sensor, as HAP-NodeJS's does.
+ */
+export class TestTierController extends EventEmitter implements Controller {
+
+  // The newest keyframe the stack holds for the camera, which a row sets. None by default.
+  public keyframe: CameraKeyframe | undefined = undefined;
+
+  // The options a camera without the stack built the controller from, kept as HAP-NodeJS keeps them.
+  public readonly legacy: Nullable<CameraControllerOptions>;
+
+  // The options a camera on the stack built the controller from.
+  public readonly options: Nullable<CameraControllerCapabilitiesOptions>;
+
+  // HomeKit's recording switch for the camera, as the stack reads it. It reads off until a row turns it on, as HAP-NodeJS's operating-mode policy reads recording off
+  // until a restore or a write turns it on. A row that needs recording on turns it on itself.
+  public recordingAllowed = false;
+
+  // Whether HAP removed the controller from its accessory.
+  public removed = false;
+
+  // Each source state stated to the controller, in order, a repeat among them.
+  public readonly sourceStates: CameraSourceState[] = [];
+
+  // Each tier stream a row's demand handed the delegate, in order.
+  public readonly streams: TestTierStream[] = [];
+
+  // The live views a row started and has not ended, by their session, and the recordings, by their stream, each of which the camera's leaving service ends.
+  readonly #liveViews = new Map<string, TestLiveView>();
+  readonly #recordings = new Map<number, Omit<CameraRecordingStart, "sensorUUID">>();
+
+  // Whether the camera's source was last stated away, and whether its accessory has been unpublished, each of which takes the camera out of service.
+  #sourceAway = false;
+  #unpublished = false;
+
+  public constructor(options: CameraControllerOptions, refusal: Error | undefined) {
+
+    super();
+
+    if(!("cameraCapabilities" in options) || !options.cameraCapabilities) {
+
+      this.legacy = options;
+      this.options = null;
+
+      return;
+    }
+
+    if(refusal) {
+
+      throw refusal;
+    }
+
+    if(!options.sensors?.motion) {
+
+      throw new Error("A camera on the multi-tier camera stack needs a motion sensor.");
+    }
+
+    this.legacy = null;
+    this.options = options;
+  }
+
+  // The stack's options, which every event a row raises reads.
+  get #capabilities(): CameraControllerCapabilitiesOptions["cameraCapabilities"] {
+
+    if(!this.options) {
+
+      throw new Error("A controller built without the multi-tier camera stack raises none of its events.");
+    }
+
+    return this.options.cameraCapabilities;
+  }
+
+  // The first video sensor's UUID, which every event a row raises names.
+  get #sensorUUID(): string {
+
+    return this.#capabilities.videoSensors[0]?.uuid ?? "";
+  }
+
+  // Raise an operating-mode change, the recording switch reading what the row set ahead of it.
+  public changeOperatingMode(change: OperatingModeChange): void {
+
+    this.emit("operating-mode-change", change);
+  }
+
+  public configureServices(): void {
+
+    // Nothing to configure: the stand-in builds no services.
+  }
+
+  public constructServices(): ControllerServiceMap {
+
+    return {};
+  }
+
+  public controllerId(): string {
+
+    return "camera";
+  }
+
+  // Raise a tier's demand as the stack raises it for its first consumer, handing the delegate a stream for the sensor's tier of that identifier.
+  public demand(tierId: number): TestTierStream {
+
+    const tier = this.#capabilities.videoSensors[0]?.tiers.find(({ id }) => id === tierId);
+
+    if(!tier) {
+
+      throw new Error("The camera's sensor describes no tier " + tierId.toString() + ".");
+    }
+
+    const stream = new TestTierStream({ keepRunning: false, peakBitrate: tier.bitrate, recorded: false, ...tier, sensorUUID: this.#sensorUUID, sound: true });
+
+    this.streams.push(stream);
+    void this.#capabilities.streaming.delegate.tierDemandStarted(stream, new AbortController().signal);
+
+    return stream;
+  }
+
+  public endLiveView(view: TestLiveView): void {
+
+    this.#liveViews.delete(view.sessionIdentifier);
+    this.emit("live-view-ended", { ...view, sensorUUID: this.#sensorUUID } satisfies CameraLiveView);
+  }
+
+  public endRecording(end: Omit<CameraRecordingEnd, "sensorUUID">): void {
+
+    this.#recordings.delete(end.streamId);
+    this.emit("recording-ended", { ...end, sensorUUID: this.#sensorUUID } satisfies CameraRecordingEnd);
+  }
+
+  public handleControllerRemoved(): void {
+
+    this.removed = true;
+  }
+
+  /* Reset the camera's settings as the operating-mode policy's part of a factory reset does, which HAP's accessory calls ahead of handleControllerRemoved as it
+   * removes the controller: recording reads off, and the stack tells one change of reason reset for each setting the stand-in stands for, each at its default, every
+   * one stored before the first is told. A camera removed with recording on hears recording turn off here, as it does on HAP-NodeJS. HAP-NodeJS's reset ends an open
+   * recording and every session ahead of the policy's part, which the stand-in leaves out: a row that resets a camera with something in flight ends it itself.
+   */
+  public handleFactoryReset(): void {
+
+    this.recordingAllowed = false;
+
+    for(const change of TIER_RESET_CHANGES) {
+
+      this.changeOperatingMode({ ...change, reason: "reset" });
+    }
+  }
+
+  public initWithServices(): void {
+
+    // Nothing to restore: the stand-in builds no services.
+  }
+
+  public latestKeyframe(): CameraKeyframe | undefined {
+
+    return this.keyframe;
+  }
+
+  // Whether HAP-NodeJS would publish the camera's Speaker, which it stands exactly where the delegate's talkbackStarted is a function.
+  public get publishesSpeaker(): boolean {
+
+    return typeof this.#capabilities.streaming.delegate.talkbackStarted === "function";
+  }
+
+  // Ask the snapshot function the stack was built with for an image of the size given.
+  public async snapshot(request: { height: number; width: number }): Promise<Buffer> {
+
+    return this.#capabilities.snapshot({ ...request, sensorUUID: this.#sensorUUID }, new AbortController().signal);
+  }
+
+  public startLiveView(view: TestLiveView): void {
+
+    this.#liveViews.set(view.sessionIdentifier, view);
+    this.emit("live-view-started", { ...view, sensorUUID: this.#sensorUUID } satisfies CameraLiveView);
+  }
+
+  /* Start a recording on the camera's sensor, as a hub's open starts one. The recording options' shouldRecord, where they carry one, is asked first with what the
+   * recording-started event would carry, and an answer of false declines the recording with nothing raised, as HAP-NodeJS's CameraBufferRecordingOptions documents.
+   * The plugin's own recording switch decides whether a row's recording starts, as it decides whether a hub's does.
+   */
+  public startRecording(start: Omit<CameraRecordingStart, "sensorUUID">): void {
+
+    const event = { ...start, sensorUUID: this.#sensorUUID } satisfies CameraRecordingStart;
+
+    if(this.#capabilities.recording?.shouldRecord?.(event) === false) {
+
+      return;
+    }
+
+    this.#recordings.set(start.streamId, start);
+    this.emit("recording-started", event);
+  }
+
+  /* Start a talker on the camera's sensor, as a controller's first talkback packet starts one: the delegate's talkbackStarted is handed the talker, and its answer is
+   * read as HAP-NodeJS reads it, a sink taking the talker's packets and any other answer declining the talker, which releases what the call registered. A delegate
+   * without the member declines every talker. The packet that started the talker, where a row gives one, is then written to the sink the talker was answered, as
+   * HAP-NodeJS's SessionTalkback writes the packet its startSink was called for, and a row reads what becomes of a talk's first packet.
+   */
+  public talk(firstPacket?: Buffer): TestTalker {
+
+    const talker = new TestTalker(this.#sensorUUID);
+    const sink = this.#capabilities.streaming.delegate.talkbackStarted?.(talker);
+
+    if(!sink) {
+
+      talker.release();
+
+      return talker;
+    }
+
+    talker.sink = sink;
+
+    if(firstPacket) {
+
+      talker.write(firstPacket);
+    }
+
+    return talker;
+  }
+
+  /* Unpublish the camera's accessory, as Homebridge's shutdown unpublishes every accessory ahead of telling a plugin of it. HAP-NodeJS's accessory hands each
+   * controller a context reading not published inside the call, which takes the camera out of service there, and the stand-in ends what is in flight in the same
+   * call. It states nothing of the camera's source, and a repeat finds the camera out of service already.
+   */
+  public unpublish(): void {
+
+    if(this.#unpublished) {
+
+      return;
+    }
+
+    this.#unpublished = true;
+
+    // A camera whose source was stated away left service then, and an unpublish finds nothing more to end.
+    if(!this.#sourceAway) {
+
+      this.#leaveService();
+    }
+  }
+
+  /* State the camera's source, as HAP-NodeJS's CameraController.updateSourceState takes it. A word that is none of the stack's source states throws a TypeError
+   * before anything else, as the real controller throws one, and every other statement is recorded, a repeat among them. A move to away takes the camera out of
+   * service inside the call, which ends what is in flight there, a repeat moves nothing, and recovering stated while away brings the source back as available does.
+   * The stand-in holds nothing through a recovering source.
+   */
+  public updateSourceState(state: CameraSourceState): void {
+
+    if(!TIER_SOURCE_STATES.includes(state)) {
+
+      throw new TypeError("The source state " + state + " is none of 'available', 'recovering' and 'away'.");
+    }
+
+    this.sourceStates.push(state);
+
+    if((state === "recovering") && !this.#sourceAway) {
+
+      return;
+    }
+
+    const away = state === "away";
+
+    if(away === this.#sourceAway) {
+
+      return;
+    }
+
+    this.#sourceAway = away;
+
+    // The camera is in service while its accessory is published and its source is not stated away, and a published camera stated away leaves it.
+    if(away && !this.#unpublished) {
+
+      this.#leaveService();
+    }
+  }
+
+  /* End what is in flight as the camera leaves service, inside the call that takes it out: each recording ends with the outcome cancelled, as HAP-NodeJS's
+   * BufferRecorder stops it, and then each live view ends, the order of HAP-NodeJS's operating-mode policy, which tells the recordings' derivation ahead of each
+   * stream service's. Each stream not yet released is released last, which is the stand-in's own order: HAP-NodeJS ends a tier it keeps running ahead of the
+   * recordings, and a tier a view held as that view's session closes. The stand-in serves no segment, and each recording ends with none.
+   */
+  #leaveService(): void {
+
+    for(const recording of [...this.#recordings.values()]) {
+
+      this.endRecording({ ...recording, outcome: "cancelled", segments: 0 });
+    }
+
+    for(const view of [...this.#liveViews.values()]) {
+
+      this.endLiveView(view);
+    }
+
+    for(const stream of this.streams) {
+
+      stream.release();
+    }
+  }
+}
+
+/**
+ * A stand-in host whose HAP-NodeJS carries the multi-tier camera stack, for the suites CI runs on a released HAP-NodeJS.
+ *
+ * @property api                - An API double whose `hap` is the stand-in, which a row hands `makeTestNvr` through `sharedPlatform` before anything is built, since
+ *                                every owner copies `api.hap` as it is constructed.
+ * @property controllers        - Every controller the stand-in's `CameraController` built, in order.
+ * @property hap                - The stand-in HAP object: the released one's exports, with the stack's enumerations, its problems channel, its controller events and
+ *                                the stand-in controller class.
+ * @property problemSubscribers - The subscriptions standing on the problems channel for an accessory.
+ * @property raiseProblem       - Deliver a problem to the subscribers of its accessory on a later microtask, as HAP-NodeJS's channel delivers one.
+ * @property refusal            - What a construction of the stand-in controller for the stack throws while it is set, as HAP-NodeJS refuses a description it
+ *                                cannot take. Unset by default.
+ */
+export interface TestTierHost {
+
+  readonly api: TestHomebridgeApi;
+  readonly controllers: readonly TestTierController[];
+  readonly hap: HAP;
+  problemSubscribers(accessoryUUID: string): number;
+  raiseProblem(problem: CameraProblem): void;
+  refusal: Error | undefined;
+}
+
+/**
+ * Build a stand-in host carrying the multi-tier camera stack over the released HAP-NodeJS every suite loads. Its HAP object passes the platform's host check, and its
+ * accessories, services and characteristics are the released HAP-NodeJS's own.
+ *
+ * @returns The stand-in host.
+ */
+export function makeTierHost(): TestTierHost {
+
+  const api = makeTestApi();
+  const controllers: TestTierController[] = [];
+  const subscribers = new Map<string, Set<(problem: CameraProblem) => void>>();
+  let refusal: Error | undefined = undefined;
+
+  // The class the stand-in HAP carries, which takes the options alone, as HAP-NodeJS's does, and joins the host's list as it is built.
+  const CameraController = class extends TestTierController {
+
+    public constructor(options: CameraControllerOptions) {
+
+      super(options, refusal);
+      controllers.push(this);
+    }
+  };
+
+  // The enumerations and events the stack adds, at HAP-NodeJS's own values, and its problems channel. The HAP type carries them already, since the plugin builds
+  // against a HAP-NodeJS that carries the stack, and the stand-in takes its one cast where they join the released exports.
+  const hap = {
+
+    ...runtime.hap,
+    CameraController,
+    CameraControllerEvents: { ...runtime.hap.CameraControllerEvents, LIVE_VIEW_ENDED: "live-view-ended", LIVE_VIEW_STARTED: "live-view-started",
+      OPERATING_MODE_CHANGED: "operating-mode-change", RECORDING_ENDED: "recording-ended", RECORDING_STARTED: "recording-started",
+      STREAMING_ENABLED_CHANGED: "streaming-enabled-change" },
+    CameraSensorIntent: { GENERIC: 255, MAIN: 1, PACKAGE: 2, UNKNOWN: 0 },
+    CameraVideoQuality: { HIGH: 2, HIGHEST: 1, LOW: 4, MEDIUM: 3 },
+    onCameraProblem: (accessoryUUID: string, subscriber: (problem: CameraProblem) => void): Disposable => {
+
+      const subscriptions = subscribers.get(accessoryUUID) ?? new Set();
+
+      subscriptions.add(subscriber);
+      subscribers.set(accessoryUUID, subscriptions);
+
+      return { [Symbol.dispose]: (): void => void subscriptions.delete(subscriber) };
+    }
+  } as unknown as HAP;
+
+  // The API double carries the stand-in from before any owner reads it, which is why the host builds its own double rather than taking one.
+  Object.defineProperty(api, "hap", { value: hap });
+
+  return {
+
+    api,
+    controllers,
+    hap,
+    problemSubscribers: (accessoryUUID: string): number => subscribers.get(accessoryUUID)?.size ?? 0,
+    raiseProblem: (problem: CameraProblem): void => queueMicrotask(() => {
+
+      for(const subscriber of subscribers.get(problem.accessoryUUID) ?? []) {
+
+        subscriber(problem);
+      }
+    }),
+    get refusal(): Error | undefined {
+
+      return refusal;
+    },
+    set refusal(value: Error | undefined) {
+
+      refusal = value;
+    }
+  };
 }

@@ -24,7 +24,7 @@
  */
 import { ACCESSORY_SAVE_WINDOW_MS, APIEvent, retry } from "homebridge-plugin-utils";
 import type { ConnectFailure, ConnectFailureType } from "./nvr-policy.ts";
-import type { ConnectOptions, ProtectCameraConfig, ProtectClient, ProtectLogging, ProtectNvrConfig } from "unifi-protect";
+import type { ConnectOptions, ProtectCameraConfig, ProtectClient, ProtectLogging, ProtectNvrConfig, ProtectSensorConfig } from "unifi-protect";
 import { G2_PRO_CHANNELS, G6_PRO_ENTRY_CHANNELS } from "../camera.fixtures.ts";
 import { PROTECT_DEVICE_REMOVAL_DELAY_INTERVAL, PROTECT_NVR_REBOOT_CONFIRM_GRACE_MS, PROTECT_NVR_REBOOT_INTERVAL, PROTECT_NVR_REBOOT_MIN_INTERVAL,
   PROTECT_NVR_REBOOT_RECENCY_MS, PROTECT_NVR_REMOVAL_STABILITY_WINDOW } from "../settings.ts";
@@ -42,6 +42,7 @@ import { TestClock, TestMqttClient, TestMqttClientFactory, assertNoUnhandledReje
 import type { TestHomebridgeApi, TestLogEntry } from "homebridge-plugin-utils/testing";
 import { TestStateStore, accessoryUuid, makeProtectState, makeTestAccessory } from "../testing.helpers.ts";
 import { describe, test } from "node:test";
+import { makeCameraConfig, makeSensorConfig } from "../devices/testing.helpers.ts";
 import type { Nullable } from "homebridge-plugin-utils";
 import { NvrHealth } from "./nvr-health.ts";
 import type { NvrPhase } from "./nvr.ts";
@@ -50,7 +51,6 @@ import { ProtectCamera } from "../devices/cameras/camera.ts";
 import { ProtectNvr } from "./nvr.ts";
 import type { TestProtectNvr } from "./testing.helpers.ts";
 import assert from "node:assert/strict";
-import { makeCameraConfig } from "../devices/testing.helpers.ts";
 import { once } from "node:events";
 
 // The instant each health observer's test clock starts at, so the sliding window is driven by the test rather than wall time. Any nonzero epoch serves: the rows stamp
@@ -2167,14 +2167,15 @@ interface LoggedInRoot {
   store: TestStateStore;
 }
 
-// What a row logs a root in with: the accessories restored onto the bridge, the camera records in the store, the MQTT a row asks for with how its double stands, the
-// feature options, and the TLS verification preference the controller's configuration holds, absent where the row names none. The MQTT options leave out the
-// factory's clock, so each double's end grace runs on the system clock and a row advancing the root's test clock never expires an end it holds.
+// What a row logs a root in with: the accessories restored onto the bridge, the camera and sensor records in the store, the MQTT a row asks for with how its double
+// stands, the feature options, and the TLS verification preference the controller's configuration holds, absent where the row names none. The MQTT options leave out
+// the factory's clock, so each double's end grace runs on the system clock and a row advancing the root's test clock never expires an end it holds.
 interface LogInOptions {
 
   accessories?: ProtectAccessory[];
   cameras?: ProtectCameraConfig[];
   mqtt?: { connected?: boolean; holdEnd?: Promise<void> };
+  sensors?: ProtectSensorConfig[];
   userOptions?: string[];
   verifyTls?: boolean;
 }
@@ -2192,9 +2193,9 @@ const FRONT_DOOR = adopted(makeCameraConfig({ channels: G6_PRO_ENTRY_CHANNELS, f
   mac: "74ACB9000001", name: "Front Door" }));
 
 /* Log a real controller root in over the controller double's platform: the row's accessories restored onto the bridge first, as Homebridge restores its cache before
- * the plugin logs in, and the row's camera records in the store the root connects to. The controller reports an uptime starting now, so the removal gate stays
- * unsettled and its stability sweep never runs, and nothing but the row's own removal reaches the platform. stop ends the run: Homebridge's shutdown, the double's
- * controller and a settle, so no observe loop or process-global subscription outlives the row.
+ * the plugin logs in, and the row's camera and sensor records in the store the root connects to. The controller reports an uptime starting now, so the removal
+ * gate stays unsettled and its stability sweep never runs, and nothing but the row's own removal reaches the platform. stop ends the run: Homebridge's shutdown, the
+ * double's controller and a settle, so no observe loop or process-global subscription outlives the row.
  *
  * The platform's MQTT factory is HBPU's test factory, so a row reads every call the root made to it. A row asking for MQTT names the refused local broker on the
  * controller's configuration, as a user names theirs, and is handed the double the factory answered, standing as the row asked.
@@ -2208,7 +2209,7 @@ async function logIn(options: LogInOptions = {}): Promise<LoggedInRoot> {
 
   const clock = new TestClock(TEST_CLOCK_EPOCH);
   const nvrConfig: ProtectNvrConfig = { ...makeNvrConfig(), firmwareVersion: "4.3.6", upSince: clock.now(), version: "7.3.70" };
-  const store = new TestStateStore(makeProtectState({ cameras: options.cameras ?? [], nvr: nvrConfig }));
+  const store = new TestStateStore(makeProtectState({ cameras: options.cameras ?? [], nvr: nvrConfig, sensors: options.sensors ?? [] }));
   const factory = new TestMqttClientFactory(options.mqtt);
   const { api, controller, logEntries, nvr: double } = makeTestNvr({ clock, mqttFactory: factory.create, store, userOptions: options.userOptions });
 
@@ -2436,6 +2437,71 @@ describe("the controller root's MQTT availability", () => {
       assert.equal(statements(mqtt, PORCH.mac).at(-1), "offline retained", "the vanished record reached the broker");
       assert.equal(statements(mqtt, SHED.mac).at(-1), "offline retained", "and the unadopted one");
       assert.equal(root.removals.removalStable, false, "with the removal gate closed");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  // The membership pass notes every configured device of its category, the doorbell's package camera through the doorbell, since a camera returning to the adopted
+  // set with its record present is in neither of the pass's lists. A device of another family is noted by its own category's pass and states itself as it leaves.
+  test("a pass that sees a camera leave the adopted set and a later pass that sees it return each note every camera and a doorbell's package camera, and a sensor " +
+    "leaving its own set states itself offline and is noted", async () => {
+
+    const GARAGE = makeSensorConfig({ id: "sensor-garage", mac: "74ACB9000201", name: "Garage Sensor" });
+    const { mqtt, root, stop, store } = await logIn({ cameras: [ PORCH, FRONT_DOOR ], mqtt: {}, sensors: [GARAGE] });
+
+    try {
+
+      const porch = root.getDeviceById(PORCH.id);
+      const frontDoor = root.getDeviceById(FRONT_DOOR.id);
+      const garage = root.getDeviceById(GARAGE.id);
+      const packageCamera = (frontDoor instanceof ProtectCamera) ? frontDoor.packageCamera : null;
+
+      assert.ok(porch && frontDoor && garage && packageCamera, "the root configured both cameras, the doorbell's package camera and the sensor");
+
+      // Each device's note is recorded as it is made, and then made as the device makes it.
+      const noted: string[] = [];
+
+      for(const [ label, device ] of [ [ "front door", frontDoor ], [ "garage", garage ], [ "package camera", packageCamera ], [ "porch", porch ] ] as const) {
+
+        const note = device.noteMembershipChanged.bind(device);
+
+        device.noteMembershipChanged = (): void => {
+
+          noted.push(label);
+          note();
+        };
+      }
+
+      mqtt.connected = false;
+      mqtt.connected = true;
+
+      // What the doorbell, which neither pass moves, has stated once the session's restatements are in.
+      const frontDoorStated = statements(mqtt, FRONT_DOOR.mac).length;
+
+      store.pushCameraPatch(PORCH.id, { isAdopted: false });
+
+      await settle();
+
+      assert.deepEqual(noted.splice(0).toSorted(), [ "front door", "package camera", "porch" ], "the pass that sees the camera leave notes every camera");
+      assert.equal(statements(mqtt, PORCH.mac).at(-1), "offline retained", "and the camera leaving states itself offline");
+      assert.equal(statements(mqtt, FRONT_DOOR.mac).length, frontDoorStated, "while a camera the pass did not move states nothing new");
+
+      store.pushCameraPatch(PORCH.id, { isAdopted: true });
+
+      await settle();
+
+      assert.deepEqual(noted.splice(0).toSorted(), [ "front door", "package camera", "porch" ], "the pass that sees it return notes every camera again");
+      assert.equal(statements(mqtt, PORCH.mac).at(-1), "online retained", "and the camera returning states itself online");
+      assert.equal(statements(mqtt, FRONT_DOOR.mac).length, frontDoorStated, "and the camera the pass did not move still states nothing new");
+
+      store.removeSensorRecord(GARAGE.id);
+
+      await settle();
+
+      assert.deepEqual(noted.splice(0), ["garage"], "the sensor's own pass notes the sensor alone");
+      assert.equal(statements(mqtt, GARAGE.mac).at(-1), "offline retained", "which states itself offline as it leaves");
     } finally {
 
       await stop();

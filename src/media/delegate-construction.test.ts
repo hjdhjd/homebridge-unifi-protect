@@ -22,7 +22,7 @@ import { AudioRecordingCodecType, AudioRecordingSamplerate } from "homebridge-pl
 import { PROTECT_PROBESIZE_OVERRIDE_MAX, PROTECT_PROBESIZE_OVERRIDE_PERMANENT_THRESHOLD, PROTECT_PROBESIZE_OVERRIDE_RESET_MS,
   PROTECT_SEGMENT_RESOLUTION } from "../settings.ts";
 import { RECORDING_AUDIO_STAND_IN, controllerIdentityOf } from "./stream-delegate.ts";
-import { Service, cameraControllerOptions, hap } from "../testing.helpers.ts";
+import { Service, cameraControllerOptions, hap, makeRecordingDelegateDouble, makeTimeshiftSupervisorDouble } from "../testing.helpers.ts";
 import { after, describe, test } from "node:test";
 import { formatLogEntry, logCount } from "homebridge-plugin-utils/testing";
 import { makeChannelProfile, makeControllableLivestreamDouble, makeTestCameraHost } from "./testing.helpers.ts";
@@ -34,6 +34,7 @@ import { ProtectSnapshot } from "./snapshot.ts";
 import { ProtectStreamingDelegate } from "./stream.ts";
 import { ProtectTimeshiftBuffer } from "./timeshift.ts";
 import { ProtectTimeshiftSupervisor } from "./timeshift-supervisor.ts";
+import type { SnapshotSource } from "./timeshift.ts";
 import assert from "node:assert/strict";
 import { makeCameraConfig } from "../devices/testing.helpers.ts";
 
@@ -131,6 +132,41 @@ describe("media-delegate construction against the ProtectCameraHost stub", () =>
     // The macOS hardware-acceleration nudge is the only warn-level line construction can emit, and it requires a hostSystem beginning with "macOS." - the harness
     // reports a bare "macOS", so it stays silent. A warn here would mean the real FfmpegOptions reached something the stub profile does not model.
     assert.equal(logEntries.filter((entry) => entry.level === "warn").length, 0, "construction warned about nothing");
+  });
+
+  // The delegate answers its outside readers from the recording delegate and the standing buffer it holds, rather than having them reach through it, so each answer
+  // is read here from a real delegate whose recording delegate and supervisor the row steers.
+  test("ProtectStreamingDelegate answers recording state and the newest keyframe from the recording delegate and the standing buffer it holds", () => {
+
+    const { controller, host } = makeTestCameraHost();
+
+    controllers.push(controller);
+
+    const stream = new ProtectStreamingDelegate(host, [[ 1920, 1080, 30 ]]);
+    const answers = (): boolean[] => [ stream.isRecordingEnabled, stream.isRecordingTransmitting ];
+
+    assert.equal(stream.keyframeSource, "timeshift buffer", "the newest keyframe is named as the standing buffer");
+    assert.deepEqual(answers(), [ false, false ], "a delegate with no recording delegate is neither recording nor sending one");
+
+    stream.hksv = makeRecordingDelegateDouble({ isRecording: true }) as unknown as ProtectRecordingDelegate;
+
+    assert.deepEqual(answers(), [ true, false ], "recording switched on is the recording delegate's answer");
+
+    stream.hksv = makeRecordingDelegateDouble({ isTransmitting: true }) as unknown as ProtectRecordingDelegate;
+
+    assert.deepEqual(answers(), [ false, true ], "and so is a recording being sent");
+
+    const supervisor = makeTimeshiftSupervisorDouble();
+    const fresh: SnapshotSource = { data: Buffer.from("invented-keyframe"), fps: 15, kind: "fresh" };
+
+    supervisor.buffer.snapshotSource = (): SnapshotSource => fresh;
+    stream.timeshift = supervisor as unknown as ProtectStreamingDelegate["timeshift"];
+
+    assert.deepEqual(stream.latestKeyframe(), fresh, "the newest keyframe is the standing buffer's");
+
+    stream.timeshift = null;
+
+    assert.deepEqual(stream.latestKeyframe(), { kind: "empty" }, "and a delegate with no standing buffer has none");
   });
 
   // The supervisor stands for every camera, a third-party camera that cannot back HKSV included, while the recording delegate stays the HKSV-capable camera's alone.

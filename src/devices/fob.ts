@@ -31,7 +31,7 @@ export class ProtectFob extends ProtectDevice<Fob> {
 
   // A fob's half of availability is its adoption alone. An idle fob reads disconnected to save its battery and is still there, so the controller's connection report
   // says nothing about it, and a fob refuses only when the controller is lost or rebooting, or the fob is unadopted or gone.
-  protected override get recordAvailable(): boolean {
+  public override get recordAvailable(): boolean {
 
     return this.fromRecord(isDeviceAdopted, false);
   }

@@ -29,6 +29,7 @@ import { OVERRIDE_ADDRESS_ZONE_WARNING, isDisruptionExpected, resolveOverrideAdd
 import { PLATFORM_NAME, PLUGIN_NAME, PROTECT_NVR_REBOOT_RECENCY_MS, PROTECT_NVR_REMOVAL_STABILITY_WINDOW } from "../settings.ts";
 import type { ProtectAccessory, ProtectDevices } from "../types.ts";
 import type { ProtectNvrOptions, ProtectOptions } from "../options.ts";
+import { TestCameraProjection, TestSensorProjection } from "../devices/testing.helpers.ts";
 import { TestClock, TestExecProcessFactory, TestLivestreamProcessFactory, TestMqttClient, TestMqttClientFactory, TestRecordingProcessFactory, TestRtpDemuxerFactory,
   TestStreamingProcessFactory, capturingLog } from "homebridge-plugin-utils/testing";
 import type { TestHomebridgeApi, TestLogEntry } from "homebridge-plugin-utils/testing";
@@ -48,8 +49,8 @@ import type { ProtectPlatform } from "../platform.ts";
 import { RebootScheduler } from "./nvr-reboot.ts";
 import { RemovalStabilityGate } from "./nvr-removal.ts";
 import { StreamingCapability } from "../devices/cameras/streaming.ts";
-import { TestCameraProjection } from "../devices/testing.helpers.ts";
 import type { TestChimeProjection } from "../devices/testing.helpers.ts";
+import { carriesTierStack } from "../media/stream-tier-policy.ts";
 import { countActiveHksvRecordings } from "./nvr-endpoints.ts";
 import { mqttTopics } from "../mqtt.ts";
 import { translateRetiredOptions } from "../options-retired.ts";
@@ -69,6 +70,9 @@ export interface TestProtectPlatform {
 
   readonly accessories: ProtectAccessory[];
   readonly api: TestHomebridgeApi;
+  // Whether the API double's HAP-NodeJS carries the multi-tier camera stack, answered through the production host check: a row that puts a stand-in host on the API
+  // double before anything is built has its cameras decide as production's would.
+  readonly carriesTierStack: boolean;
   // The platform's claim on an accessory, mirrored over the map below, so a row reads which owner stands behind an accessory and a removal's release lands where it does
   // in production.
   readonly claimAccessory: (accessory: ProtectAccessory, owner: { readonly isAvailable: boolean }) => void;
@@ -694,6 +698,7 @@ export function makeTestNvr(options: { chimes?: TestChimeProjection[]; clock?: T
 
       accessories: accessories,
       api: api,
+      carriesTierStack: carriesTierStack(api.hap),
       claimAccessory: (accessory: ProtectAccessory, owner: { readonly isAvailable: boolean }): void => void claims.set(accessory.UUID, owner),
       claims: claims,
       clock: clock,
@@ -855,9 +860,9 @@ export class TestConnection {
 
 /**
  * Build the client a connected controller root reads, for a row that runs the real root through its connect port: the controller record, the store, the liveview
- * collection and each camera's projection read through that store, a TestConnection as its connection monitor, an activity stream that carries no event, so the root's
- * router finds none and ends, and a reboot command the controller accepts, which a row replaces to hold or refuse it. The client owns no resources, so its disposal does
- * nothing.
+ * collection and each camera's and sensor's projection read through that store, a TestConnection as its connection monitor, an activity stream that carries no event,
+ * so the root's router finds none and ends, and a reboot command the controller accepts, which a row replaces to hold or refuse it. The client owns no resources, so its
+ * disposal does nothing.
  *
  * @param options           - Client inputs.
  * @param options.nvrConfig - The controller record the root reads through client.nvr.config and client.nvr.peek.
@@ -890,6 +895,7 @@ export function makeConnectedClient(options: { nvrConfig: ProtectNvrConfig; stor
 
       // No-op: the double's controller accepts the command, and a row moves the connection levers for whatever follows.
     },
+    sensor: (id: string): TestSensorProjection => new TestSensorProjection(id, store),
     state: store
   };
 

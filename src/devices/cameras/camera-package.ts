@@ -5,13 +5,13 @@
 import type { CharacteristicValue, Service } from "homebridge";
 import { PACKAGE_CAMERA_NAME_SUFFIX, ProtectReservedNames, packageCameraId } from "../../types.ts";
 import { buildAdvertisedProfiles, buildChannelProfile, formatResolution, formatSizeRates, isPackageChannel } from "../../media/resolution.ts";
+import { presenceChanged, retry } from "homebridge-plugin-utils";
 import type { AdvertisedStreams } from "./camera.ts";
 import type { ChannelProfile } from "../../media/resolution.ts";
 import type { Nullable } from "homebridge-plugin-utils";
 import { ProtectCamera } from "./camera.ts";
 import type { ProtectPersistedContextState } from "../../types.ts";
 import type { ProtectState } from "unifi-protect";
-import { retry } from "homebridge-plugin-utils";
 
 // Package camera class. Extends ProtectCamera and represents the secondary camera channel on Protect doorbells that ship with one. The package camera is a HomeKit
 // sub-view of its parent doorbell's shared camera projection, not a Protect device of its own - it is self-observing over that shared projection, deriving its identity
@@ -73,7 +73,7 @@ export class ProtectCameraPackage extends ProtectCamera {
     // Deliberately empty: the parent camera registers for the shared topic.
   }
 
-  public override publishAvailability(): void {
+  protected override publishAvailability(): void {
 
     // Deliberately empty: the parent camera states the shared topic.
   }
@@ -146,13 +146,28 @@ export class ProtectCameraPackage extends ProtectCamera {
     // Deliberately empty: the parent camera's watch speaks for the shared hardware.
   }
 
-  // The package camera configures neither the status light nor night vision when its controller registers, deliberately doing nothing here. Its controller carries a
-  // recording arm, so the registration gives the package accessory an operating-mode service too, but the status light and night vision are the parent camera's
-  // hardware, controlled from the parent's tile alone. The package's own streaming capability sends it the same notice the parent receives, so the inert override is
-  // what keeps them off the package's tile.
+  /* The package camera's registration runs the status light half of the camera-details pass alone. Its controller carries a recording arm, which gives the package
+   * accessory an operating-mode service too. HAP-NodeJS's camera-wide operating-mode service carries the status light on every camera on its multi-tier camera stack,
+   * and there the package camera's setting stands on its own operating-mode service and follows the shared light as its parent's does, pushed by the parent's status
+   * light reaction rather than an observer of the package's own. On the single-tier camera stack the status light stays the parent's, which offersStatusLight
+   * decides. Night vision is never configured here: it stays on the parent's tile.
+   */
   public override onControllerRegistered(): void {
 
-    // Deliberately empty: the parent camera's tile controls the shared hardware.
+    const service = this.accessory.getService(this.hap.Service.CameraOperatingMode);
+
+    // A status light the pass attached or removed changes the service Homebridge's accessory cache holds, and the accessory is marked for the next save.
+    if(service && presenceChanged(this.configureStatusLight(service))) {
+
+      this.platform.persistence.persist(this.accessory);
+    }
+  }
+
+  // The package camera offers the status light on the multi-tier camera stack alone, under its parent's terms, which the package resolves from its parent's scope. A
+  // package camera on the single-tier camera stack carries none, and one that falls back to it sheds the one it attached.
+  protected override get offersStatusLight(): boolean {
+
+    return this.usesTierStack && super.offersStatusLight;
   }
 
   // Seed the package camera's synthetic identity. Unlike a real device, the package camera carries no MAC of its own - it is reserved for real Protect devices - so we
@@ -191,6 +206,11 @@ export class ProtectCameraPackage extends ProtectCamera {
     //
     // The package advertises the recording audio stand-in and runs no probe, because its derivation is synchronous by contract and a probe would await the stream. A
     // package recording whose stream differs from the stand-in is transcoded to it.
+    //
+    // The package decides its stack by its parent's rule over the record they share, held from this first derivation that yields its profile. Its one profile is its
+    // channel as it is, which is also the one tier it streams on the multi-tier camera stack.
+    this.holdStackDecision(this.derivesTierStack);
+
     return { audioFormat: null, probe: null, profiles: [profile],
       resolutions: buildAdvertisedProfiles([profile], { fixedFps: 15 }).map((entry) => entry.resolution) };
   }
@@ -199,6 +219,14 @@ export class ProtectCameraPackage extends ProtectCamera {
   // synthesized list against one fixed native top rather than a set of named channels. It carries none of the parent's profile pins - the package has a single channel,
   // so there is nothing for a profile preference to select between.
   public override onStreamingEstablish(derived: AdvertisedStreams): void {
+
+    // A package camera on the multi-tier camera stack narrates at debug alone, as its parent does.
+    if(this.usesTierStack) {
+
+      this.narrateTierEstablish(derived);
+
+      return;
+    }
 
     // The package derivation supplies exactly one profile, and the guarded read is what the index-access typing requires of any caller.
     const nativeTop = derived.profiles[0]?.resolution;
@@ -393,8 +421,14 @@ export class ProtectCameraPackage extends ProtectCamera {
   }
 
   // Make our RTSP stream findable. This is the RTSP-consuming view of the package channel: a direct session dials the channel over RTSP, so a channel the controller
-  // has not enabled has no stream to offer and we answer nothing rather than handing back a URL that cannot connect.
+  // has not enabled has no stream to offer and we answer nothing rather than handing back a URL that cannot connect. A package camera on the multi-tier camera stack
+  // dials no RTSP and answers nothing as well.
   public override selectChannel(): Nullable<ChannelProfile> {
+
+    if(this.usesTierStack) {
+
+      return null;
+    }
 
     const profile = this.#packageProfile();
 
@@ -410,8 +444,13 @@ export class ProtectCameraPackage extends ProtectCamera {
 
   // Whether the package channel currently has RTSP enabled. The parent's forward through the streaming capability is wrong here: the package's published list is its own
   // single profile, and this fact must read live off the shared projection. Read non-throwing, so a package whose record has vanished in the removal grace answers false
-  // rather than throwing.
+  // rather than throwing. A package camera on the multi-tier camera stack dials no RTSP and has none.
   public override get hasRtspStream(): boolean {
+
+    if(this.usesTierStack) {
+
+      return false;
+    }
 
     return this.fromRecord((config) => config.channels.find(isPackageChannel)?.isRtspEnabled ?? false, false);
   }

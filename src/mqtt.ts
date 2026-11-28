@@ -94,11 +94,12 @@ export const mqttTopics = mqttTopicCatalog({
     publish: "`true` or `false` for the on/off state of a relay output. Outputs are numbered starting at 1.",
     set: "`true` or `false` to turn a relay output on or off.", topic: "relay/{output}" },
   rtsp: { devices: ["camera"],
-    get: "`true` will request that the plugin publish a message to the `rtsp` topic containing a JSON of RTSP URLs for the camera or doorbell.",
+    get: "`true` will request that the plugin publish a message to the `rtsp` topic containing a JSON of RTSP URLs for the camera or doorbell. A camera " +
+      "streaming natively in HomeKit does not answer this request.",
     label: "RTSP information",
     publish: "`{name: \"URL\"}`. Represents a JSON containing the RTSP URLs for whichever of this camera's channels currently have RTSP enabled, which is an " +
       "empty JSON object when none of them do. `Name` is the name assigned by UniFi Protect to the RTSP URL. `URL` represents the URL that can be used for " +
-      "streaming.", topic: "rtsp" },
+      "streaming. A camera streaming natively in HomeKit does not publish this topic.", topic: "rtsp" },
   securitysystem: { devices: ["controller"], get: "`true` will trigger a publish event of the current state of the security system accessory.",
     label: "security system state",
     publish: "One of `Alarm`, `Away`, `Home`, `Night`, `Off`. This message is published every time the security state is set.",

@@ -3,11 +3,12 @@
  * camera.ts: Camera device class for UniFi Protect.
  */
 import { AudioRecordingCodecType, capabilityGate, formatErrorMessage, parseValueList, presenceChanged, toStartCase, validCharacteristic } from "homebridge-plugin-utils";
-import type { Camera, LivestreamSource, ProtectState, SnapshotOptions, TalkbackSession } from "unifi-protect";
+import type { Camera, LivestreamSource, ProtectState, SnapshotOptions, TalkbackAudioCodec, TalkbackSession } from "unifi-protect";
 import type { ChannelProfile, SelectChannelOptions } from "../../media/resolution.ts";
 import type { CharacteristicValue, Resolution, Service } from "homebridge";
 import type { LivestreamAudioFormat, StreamingDelegate } from "../../media/stream-delegate.ts";
 import type { LivestreamHostOptions, ProtectCameraHost } from "../../media/camera-host.ts";
+import type { Nullable, PresenceTransition } from "homebridge-plugin-utils";
 import { PROTECT_FFMPEG_AUDIO_FILTER_FFTNR, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS, PROTECT_NVR_REBOOT_RECENCY_MS,
   PROTECT_SEGMENT_RESOLUTION } from "../../settings.ts";
 import type { ProtectAccessory, ProtectPersistedContextState, ProtectServiceNaming } from "../../types.ts";
@@ -22,7 +23,6 @@ import type { AmbientLightCapability } from "./ambient-light.ts";
 import type { DoorbellCapability } from "./doorbell.ts";
 import type { LivestreamSubscription } from "../../media/livestream.ts";
 import type { NightVisionCommand } from "./night-vision-policy.ts";
-import type { Nullable } from "homebridge-plugin-utils";
 import { ProtectAuthorizationError } from "unifi-protect";
 import type { ProtectCameraPackage } from "./camera-package.ts";
 import { ProtectDevice } from "../device.ts";
@@ -32,9 +32,11 @@ import { ProtectReservedNames } from "../../types.ts";
 import { RtspLivestreamSubscription } from "../../media/livestream.ts";
 import type { StreamQualityTier } from "../../options.ts";
 import type { StreamingCapability } from "./streaming.ts";
+import type { TierSelection } from "../../media/stream-tier-policy.ts";
 import { configured } from "../device-base.ts";
 import { isolateAccessoryChange } from "../../nvr/nvr-accessory-change.ts";
 import { mqttTopics } from "../../mqtt.ts";
+import { offeredTierChannels } from "../../media/stream-tier-policy.ts";
 
 // The source tag threaded through the capability-reconcile and doorbell-capability methods: "construct" marks establishment (a fresh adoption or a Homebridge
 // restart), "observe" a live reconcile. The establishment-only side effects - the Access lock's SECURED resting stamp and the night vision dimmer's value push - branch
@@ -113,6 +115,9 @@ export interface ProtectCameraHints extends ProtectHints {
   // The single RTSP stream profile (LOW, MEDIUM, or HIGH) pinned to feed the timeshift buffer; unset when Protect is left to negotiate the best available profile.
   substrateDefault?: string;
 
+  // The stream qualities the camera offers, keeps running and records from on HAP-NodeJS's multi-tier camera stack, as its options select them.
+  tierSelection: TierSelection;
+
   // Whether the camera's video stream is transcoded rather than passed through.
   transcode: boolean;
 
@@ -150,6 +155,10 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
   // arm never double-register (homebridge-plugin-utils subscribe is not safe to call twice). It starts false, and ProtectCamera's own configureDoorbellRingMqtt alone
   // sets it, after the gate passes.
   #ringMqttRegistered = false;
+  // Whether the RTSP information MQTT subscription has been registered, which keeps its registration sites (configureMqtt at setup, for a camera that will stand on
+  // the single-tier camera stack, and the derivation that holds that stack, which reaches a camera that falls back to it) from double-registering. It starts false,
+  // and configureRtspMqtt alone sets it, after the subscribe.
+  #rtspMqttRegistered = false;
   // The composed ambient light capability, built the first time this camera reconciles and held for the rest of its life, which the accessor's single assignment is what
   // holds. Nullable until then, and again once the camera is torn down.
   #ambientLight: Nullable<AmbientLightCapability> = null;
@@ -168,6 +177,10 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
   // Whether this camera has already said that its recording audio format could not be read before its controller was built. The stand-in it advertises instead holds
   // until a restart, so the line is said once per camera rather than on every derivation that finds the stream unreadable.
   #reportedRecordingAudioStandIn = false;
+  // The camera's stack decision: null until the first derivation that yields profiles, then true for HAP-NodeJS's multi-tier camera stack and false for the single-tier
+  // camera stack, held until a restart. A refusal of the camera's description by the stack sets it false for the rest of the run, which is the one write after the
+  // first.
+  #tierStack: Nullable<boolean> = null;
   // Narrow the inherited hint bag to the camera family's shape. The bag is not projection-derived, so it cannot ride the class's projection parameter the way the device
   // handle and the config view do; a type-only re-declaration is the honest mechanism, and it costs one line because nothing is emitted for it.
   declare public hints: ProtectCameraHints;
@@ -271,6 +284,8 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
       probesize: 16384,
       smartDetect: smartDetect,
       smartDetectSensors: smartDetect && this.hasFeature("Motion.SmartDetect.ObjectSensors"),
+      tierSelection: { alwaysOn: this.#readQualityList("Video.Stream.AlwaysOn"), available: this.#readQualityList("Video.Stream.Available"),
+        recorded: this.resolveChannelPin("Video.HKSV.Recording.Quality") },
       transcode: this.hasFeature("Video.Transcode"),
       transcodeBitrate: this.getFeatureNumber("Video.Transcode.Bitrate") ?? -1,
       transcodeHighLatency: this.hasFeature("Video.Transcode.HighLatency"),
@@ -333,6 +348,13 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
 
     // Configure accessory information.
     this.configureInfo();
+
+    // State the native streaming option for a camera that meets every other term of the multi-tier camera stack's rule, since only there does it decide the camera's
+    // stack.
+    if(this.#suitsTierStack) {
+
+      this.announceFeature({ label: "Native HomeKit streaming", option: "Video.Stream.Native" });
+    }
 
     // Configure MQTT services.
     this.configureMqtt();
@@ -570,11 +592,16 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     const cam = this.nvr.client.state.selectors.camera.byId(this.device.id);
 
     // The RTSP channel set and the negotiated video codec both shape the HomeKit streaming surface, so a change to either re-derives it. Separate observers, not one
-    // tuple: a fresh tuple would never dedup on Object.is, whereas each field dedups natively as its own slice.
+    // tuple: a fresh tuple would never dedup on Object.is, whereas each field dedups natively as its own slice. The codec is also a term of the source state a delegate
+    // on the multi-tier camera stack states, and its change notes this camera's delegate and its package camera's, which shares the record and observes no codec itself.
     this.observeState({ key: "camera.channels", selector: state => cam(state)?.channels, title: "video streaming" },
       () => void this.acquireStreaming().reconcile());
-    this.observeState({ key: "camera.videoCodec", selector: state => cam(state)?.videoCodec, title: "video streaming" },
-      () => void this.acquireStreaming().reconcile());
+    this.observeState({ key: "camera.videoCodec", selector: state => cam(state)?.videoCodec, title: "video streaming" }, () => {
+
+      this.stream?.noteSourceChanged?.();
+      this.packageCamera?.stream?.noteSourceChanged?.();
+      void this.acquireStreaming().reconcile();
+    });
 
     // The published channel profiles bake their RTSP URLs against the connection host at derivation time (rtspHost feeds buildChannelProfile), so a camera IP change must
     // re-derive them. The reconcile chokepoint's derivation half is safe to re-run and its create-once delegate half is already guarded, so routing the host change here
@@ -605,9 +632,16 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     this.observeState({ key: "camera.smartDetectSettings", selector: state => cam(state)?.smartDetectSettings, title: "tamper detection" },
       () => void this.reconcileCapabilities("observe"));
 
-    // The remaining device-detail reactions, decomposed per field so each updates only its own characteristics and wakes only on its own slice.
+    // The remaining device-detail reactions, decomposed per field so each updates only its own characteristics and wakes only on its own slice. On the multi-tier
+    // camera stack the status light is also a setting of the package camera, which shares the record and observes no status light itself, and a change pushes the
+    // package camera's after this camera's. The push writes only where the characteristic stands, which leaves a package camera on the single-tier camera stack
+    // untouched.
     this.observeState({ key: "camera.ispSettings", selector: state => cam(state)?.ispSettings, title: "night vision" }, () => this.updateNightVision());
-    this.observeState({ key: "camera.ledSettings", selector: state => cam(state)?.ledSettings, title: "the status light" }, () => this.updateStatusIndicator());
+    this.observeState({ key: "camera.ledSettings", selector: state => cam(state)?.ledSettings, title: "the status light" }, () => {
+
+      this.updateStatusIndicator();
+      this.packageCamera?.updateStatusIndicator();
+    });
     this.observeState({ key: "camera.recordingSettings", selector: state => cam(state)?.recordingSettings, title: "recording" },
       () => this.updateRecordingSwitches());
 
@@ -687,7 +721,7 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
 
       const fire = shouldDeliverBareMotion({
 
-        hksvRecording: this.stream?.hksv?.isRecording ?? false,
+        hksvRecording: this.stream?.isRecordingEnabled ?? false,
         smartCapable: (featureFlags.smartDetectAudioTypes.length > 0) || (featureFlags.smartDetectTypes.length > 0),
         smartDetectEnabled: this.hints.smartDetect
       });
@@ -697,7 +731,7 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
         this.nvr.events.motionEventHandler(this);
       }
 
-      if(this.packageCamera?.stream?.hksv?.isRecording) {
+      if(this.packageCamera?.stream?.isRecordingEnabled) {
 
         this.nvr.events.motionEventHandler(this.packageCamera);
       }
@@ -745,8 +779,8 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     // The RTSP-debug path (Debug.Video.Timeshift.UseRtsp) feeds the timeshift buffer from the camera's RTSP stream through FFmpeg instead of the controller's native
     // livestream: FFmpeg copies the camera's video untouched into fMP4 and re-encodes only the audio. It is gated on the debug feature alone - no HKSV recording
     // precondition - so it engages from startup for the standing buffer. The audio target is the recording stand-in rather than any HKSV recording configuration
-    // HomeKit selected.
-    if(this.hasFeature("Debug.Video.Timeshift.UseRtsp") && this.stream) {
+    // HomeKit selected. It never serves a camera on the multi-tier camera stack, which dials no RTSP.
+    if(this.hasFeature("Debug.Video.Timeshift.UseRtsp") && this.stream && !this.usesTierStack) {
 
       // The debug feed dials the handed channel over RTSP, so a channel the controller has not enabled has nothing for FFmpeg to connect to. We say so once and fall
       // through to the native pooled path rather than failing the buffer outright, and we clear the latch on the success path so a re-broken configuration re-narrates.
@@ -783,7 +817,7 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
       { channel: channelProfile.channel.id, type: "channel" };
     const requestId = this.name + ":" + ((channelProfile.lens !== undefined) ? "0." + channelProfile.lens.toString() : channelProfile.channel.id.toString());
 
-    return this.device.livestream({ chunkSize: 16384, discardOnDispose: opts.discardOnDispose, requestId: requestId, route: "preferDirect",
+    return this.device.livestream({ audio: opts.audio, chunkSize: 16384, discardOnDispose: opts.discardOnDispose, requestId: requestId, route: "preferDirect",
       segmentLength: segmentLength, signal: opts.signal, source: source, timestamps: true, urgency: opts.urgency });
   }
 
@@ -796,10 +830,11 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
   }
 
   // Open a send-direction two-way-audio (talkback) channel to this camera's speaker. The narrow public interface onto the camera projection's talkback command, mirroring
-  // snapshotFromController - the camera owns "talk to me" while keeping the device projection encapsulated. The streaming delegate's two-way-audio path opens this, then
-  // drains the return-audio FFmpeg's stdout into the returned session. The command negotiates the WebSocket and connects atomically (returns a live session or throws),
-  // and throws a ProtectUnsupportedError for a camera with no speaker; the caller treats a throw as "no talkback" and tears down its return-audio plumbing.
-  public async talkback(opts: { signal?: AbortSignal } = {}): Promise<TalkbackSession> {
+  // snapshotFromController - the camera owns "talk to me" while keeping the device projection encapsulated. The single-tier camera stack's two-way-audio path opens one
+  // in AAC, the codec the command defaults to, and drains the return-audio FFmpeg's stdout into it, and the multi-tier camera stack opens one in Opus for each talker
+  // and sends it the talker's own Opus packets. The command negotiates the session and connects atomically (returns a live session or throws), and throws a
+  // ProtectUnsupportedError for a camera with no speaker; each caller treats a throw as "no talkback" and says why.
+  public async talkback(opts: { audio?: TalkbackAudioCodec; signal?: AbortSignal } = {}): Promise<TalkbackSession> {
 
     return this.device.talkback(opts);
   }
@@ -1242,40 +1277,36 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
       return false;
     }
 
-    // Each characteristic below follows its own verdict, and a pass that keeps one binds its handlers and writes its initial value exactly as a pass that attaches one
-    // does: a characteristic restored from the accessory cache carries no handlers and answers kept on the first pass after a restart.
-    const statusLightTransition = validCharacteristic({ characteristic: this.hap.Characteristic.CameraOperatingModeIndicator, service,
-      validate: this.isHksvCapable && this.hints.ledStatus });
-
-    if((statusLightTransition === "attached") || (statusLightTransition === "kept")) {
-
-      // Turn the status light on or off.
-      service.getCharacteristic(this.hap.Characteristic.CameraOperatingModeIndicator).onGet(this.answering(() => this.statusLed));
-      service.getCharacteristic(this.hap.Characteristic.CameraOperatingModeIndicator).onSet(
-        this.answering(async (value: CharacteristicValue) => this.setStatusLed(!!value)));
-
-      // Initialize the status light state.
-      service.updateCharacteristic(this.hap.Characteristic.CameraOperatingModeIndicator, this.statusLed);
-    }
-
+    /* Each characteristic below follows its own verdict, and a pass that keeps one binds its handlers and writes its initial value exactly as a pass that attaches one
+     * does: a characteristic restored from the accessory cache carries no handlers and answers kept on the first pass after a restart.
+     *
+     * A camera on HAP-NodeJS's multi-tier camera stack binds a write handler for the status light and night vision that refuses a write while the camera is
+     * unavailable and does nothing else: the stack stores a write the handler lets through and reports it as its controller's operating-mode change, which its
+     * delegate hands to applyOperatingModeWrite, and a handler that commanded the camera here would command it a second time for the one write. The put-back
+     * applyOperatingModeWrite makes serves a command the controller refuses, and a reset and a restore are put back through putOperatingModeBack.
+     */
+    const statusLightTransition = this.configureStatusLight(service);
     const nightVisionTransition = validCharacteristic({ characteristic: this.hap.Characteristic.NightVision, service,
       validate: this.isHksvCapable && this.hints.nightVision });
 
     if((nightVisionTransition === "attached") || (nightVisionTransition === "kept")) {
 
       service.getCharacteristic(this.hap.Characteristic.NightVision).onGet(this.answering(() => this.nightVision));
-      service.getCharacteristic(this.hap.Characteristic.NightVision).onSet(this.answering(async (value: CharacteristicValue) => {
 
-        const command = nightVisionToggleCommand(value === true);
+      if(this.usesTierStack) {
 
-        // Push the new night vision setting to the controller, reporting any failure through the shared command-error helper and reverting the characteristic on failure.
-        if(!(await this.runDeviceCommand("set night vision to " + command.irLedMode, () => this.device.update({ ispSettings: command })))) {
+        service.getCharacteristic(this.hap.Characteristic.NightVision).onSet(this.answering(() => undefined));
+      } else {
 
-          this.reflectAfterSet(() => service.updateCharacteristic(this.hap.Characteristic.NightVision, !value));
+        service.getCharacteristic(this.hap.Characteristic.NightVision).onSet(this.answering(async (value: CharacteristicValue) => {
 
-          return;
-        }
-      }));
+          // Push the new night vision setting to the controller, reverting the characteristic on failure.
+          if(!(await this.#commandNightVision(value === true))) {
+
+            this.reflectAfterSet(() => service.updateCharacteristic(this.hap.Characteristic.NightVision, !value));
+          }
+        }));
+      }
 
       // Initialize the night vision state.
       service.updateCharacteristic(this.hap.Characteristic.NightVision, this.nightVision);
@@ -1288,6 +1319,103 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     }
 
     return true;
+  }
+
+  /* The status light half of the camera-details pass, on the operating-mode service its caller found, which the package camera's registration runs alone. The
+   * characteristic stands where offersStatusLight reads true, reads the light's own state and takes its first value, and its transition goes back to the caller, whose
+   * persist rule reads it. A camera on the multi-tier camera stack binds the write handler the pass describes, which refuses a write while the camera is unavailable
+   * and does nothing else, on this service and on the camera-wide operating-mode service its controller's registration stands, which carries the status light for
+   * every camera on the stack whatever offersStatusLight reads.
+   */
+  protected configureStatusLight(service: Service): PresenceTransition {
+
+    const transition = validCharacteristic({ characteristic: this.hap.Characteristic.CameraOperatingModeIndicator, service, validate: this.offersStatusLight });
+
+    if((transition === "attached") || (transition === "kept")) {
+
+      // Turn the status light on or off.
+      service.getCharacteristic(this.hap.Characteristic.CameraOperatingModeIndicator).onGet(this.answering(() => this.statusLed));
+
+      if(this.usesTierStack) {
+
+        service.getCharacteristic(this.hap.Characteristic.CameraOperatingModeIndicator).onSet(this.answering(() => undefined));
+      } else {
+
+        service.getCharacteristic(this.hap.Characteristic.CameraOperatingModeIndicator).onSet(
+          this.answering(async (value: CharacteristicValue) => this.setStatusLed(!!value)));
+      }
+
+      // Initialize the status light state.
+      service.updateCharacteristic(this.hap.Characteristic.CameraOperatingModeIndicator, this.statusLed);
+    }
+
+    if(this.usesTierStack) {
+
+      this.accessory.getService(this.hap.Service.CameraGlobalOperatingMode)?.getCharacteristic(this.hap.Characteristic.CameraOperatingModeIndicator).
+        onSet(this.answering(() => undefined));
+    }
+
+    return transition;
+  }
+
+  // Whether the camera's operating-mode service offers the status light: the camera can back HomeKit Secure Video and the status light option is on.
+  protected get offersStatusLight(): boolean {
+
+    return this.isHksvCapable && this.hints.ledStatus;
+  }
+
+  // Command night vision on or off, reporting any failure through the shared command-error helper. Answers whether the controller took the command.
+  async #commandNightVision(on: boolean): Promise<boolean> {
+
+    const command = nightVisionToggleCommand(on);
+
+    return this.runDeviceCommand("set night vision to " + command.irLedMode, () => this.device.update({ ispSettings: command }));
+  }
+
+  /* Command the status light or night vision for a write HomeKit made through HAP-NodeJS's multi-tier camera stack, which reports the write as its controller's
+   * operating-mode change. Each answers under the option that stands its control up, and a command the controller refuses puts the camera's own state back on the
+   * characteristic the write changed, as the camera's own push writes it.
+   *
+   * The set handler the camera-details pass binds refuses a write while the camera is unavailable, and one it lets through is stored by the stack and told here
+   * through the operating-mode change. The put-back here serves a command the controller refuses, and a reset and a restore are put back through
+   * putOperatingModeBack. Nothing here rejects, since the delegate voids the promise and a rejection would go unheard: a camera whose controller or record goes away
+   * after its handler let the write through has its command fail, which the shared command-error helper reports and answers as refused.
+   */
+  public async applyOperatingModeWrite(field: "nightVision" | "operatingModeIndicator", value: boolean): Promise<void> {
+
+    if(field === "nightVision") {
+
+      if(this.hints.nightVision && !(await this.#commandNightVision(value))) {
+
+        this.putOperatingModeBack(field);
+      }
+
+      return;
+    }
+
+    if(this.hints.ledStatus && !(await this.setStatusLed(value))) {
+
+      this.putOperatingModeBack(field);
+    }
+  }
+
+  // Put the camera's own status light or night vision back on the setting HomeKit sees, through the camera's own push of each, which keeps its option gate. The pushes
+  // read the camera's record, so a camera whose record has gone, which has no state of its own left to show, writes nothing.
+  public putOperatingModeBack(field: "nightVision" | "operatingModeIndicator"): void {
+
+    if(!this.recordPresent) {
+
+      return;
+    }
+
+    if(field === "nightVision") {
+
+      this.updateNightVision();
+
+      return;
+    }
+
+    this.updateStatusIndicator();
   }
 
   // Configure cropping characteristics.
@@ -1378,7 +1506,8 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     await this.ambientLight.reconcile();
   }
 
-  /* Resolve one of this camera's channel pins: the single stream-quality tier this configuration names for it, or null when it names none.
+  /* Resolve one of this camera's single-quality options, a channel pin or the quality a camera streaming natively records from: the single stream-quality tier this
+   * configuration names for it, or null when it names none.
    *
    * The readings this tells apart are the ones the device base's list read tells apart, one wrapper philosophy written twice. A pin disabled at some scope pins
    * nothing. A pin enabled with no stored tier keeps the meaning a bare enable has always had and resolves the tier the catalog registers as its default, so
@@ -1421,6 +1550,14 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     return pinned;
   }
 
+  // Read one of this camera's stream-quality lists as the tiers it selects, in the tier table's order, through the device base's list read.
+  #readQualityList(option: string): StreamQualityTier[] {
+
+    const selected = this.getFeatureList(option, STREAM_QUALITY_TIERS.map((entry) => entry.choice));
+
+    return STREAM_QUALITY_TIERS.filter((entry) => selected.includes(entry.choice)).map((entry) => entry.tier);
+  }
+
   /* Derive the streaming surface HomeKit advertises for this camera. This is the camera family's derivation HOST HOOK - public because the composed streaming capability
    * drives it across the composition boundary, and NON-ASYNC by declaration so a host whose derivation needs no controller round trip can override it with a plain value.
    * The value-or-promise union is what makes that override legal: an async method cannot declare a non-promise return type, so the asynchronous work lives in the private
@@ -1432,8 +1569,14 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     return this.#deriveStreams();
   }
 
-  // The parent camera's derivation: enable RTSP across the camera's channels where the configuration needs it, then synthesize the advertised profile list HomeKit
-  // consumes. Always re-run (every channel / codec / connection-host change re-derives), and null on every path that yields no advertisable list.
+  /* The parent camera's derivation: enable RTSP across the camera's channels where the configuration needs it, then synthesize the advertised profile list HomeKit
+   * consumes. Always re-run (every channel / codec / connection-host change re-derives), and null on every path that yields no advertisable list.
+   *
+   * A derivation for HAP-NodeJS's multi-tier camera stack enables no RTSP and runs no recording audio probe, since the stack streams the livestream as the camera sends
+   * it, and it hands the camera's own channels on as its profiles, among which its stream-quality options pick the tiers it offers. It is the stack the camera holds, or
+   * while it holds none the stack it qualifies for as its record and options read, and the first derivation that yields profiles holds its stack for the rest of the
+   * run.
+   */
   async #deriveStreams(): Promise<Nullable<AdvertisedStreams>> {
 
     // No channels exist on this camera or we don't have access to the bootstrap configuration.
@@ -1441,6 +1584,8 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
 
       return null;
     }
+
+    const tierStack = this.derivesTierStack;
 
     /* Whether this camera's configuration genuinely streams over RTSP. We enable RTSP on a camera's behalf only where something actually consumes it: live views drawn
      * directly over RTSP for a codec FFmpeg can carry that way, a direct-RTSP quality pin whose named channel must stay reachable, or the RTSP-debug buffer feed. The
@@ -1454,7 +1599,7 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
      * behalf, and its snapshots fall back from the buffer to the controller's snapshot API rather than to an RTSP stream.
      */
     const needsRtspTransport = !this.usesTimeshiftLivestream && (this.ufp.videoCodec !== "av1");
-    const needsRtsp = needsRtspTransport || this.hasFeature("Debug.Video.Timeshift.UseRtsp") || Boolean(this.resolveChannelPin("Video.Rtsp.Only"));
+    const needsRtsp = !tierStack && (needsRtspTransport || this.hasFeature("Debug.Video.Timeshift.UseRtsp") || Boolean(this.resolveChannelPin("Video.Rtsp.Only")));
 
     // Ensure RTSP is enabled on every channel. This is a write-through config change with no read-after-write: when a channel still needs RTSP, we enable them all and
     // return, letting the channels observer (wired in spawnCameraObservers) re-run this method once the change reconciles, at which point every channel reads back
@@ -1531,6 +1676,13 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
       return null;
     }
 
+    if(tierStack) {
+
+      this.holdStackDecision(true);
+
+      return { audioFormat: null, probe: null, profiles: nativeEntries, resolutions: profiles.map(profile => profile.resolution) };
+    }
+
     const recordingAudio = await this.#probeRecordingAudio(profiles);
 
     // The camera can be removed while the probe waits on its stream, the same exposure the RTSP write above carries across its await. A vanished camera has nothing to
@@ -1544,6 +1696,12 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
 
     // Hand back the derived surface: the recording audio format and the probe that read it, the supported profiles with their URLs, and the resolution list the
     // CameraController is built from.
+    this.holdStackDecision(false);
+
+    // A camera on the single-tier camera stack publishes its RTSP information, which this registers for a camera that falls back to it, or whose record qualified
+    // for the multi-tier camera stack at setup and stopped qualifying before a derivation yielded.
+    this.configureRtspMqtt();
+
     return { ...recordingAudio, profiles: profiles, resolutions: profiles.map(profile => profile.resolution) };
   }
 
@@ -1589,7 +1747,7 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     }
 
     const subscription = this.livestream(profile, { discardOnDispose: true, segmentLength: PROTECT_SEGMENT_RESOLUTION, signal: this.observeSignal,
-      urgency: () => (this.stream?.hksv?.isTransmitting ? PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS : PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS) });
+      urgency: () => (this.stream?.isRecordingTransmitting ? PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS : PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS) });
     const established = await subscription.whenEstablished();
 
     // The camera can be removed, or the controller shut down, while the stream establishes. Nothing will build a delegate for it, so the subscription is released here
@@ -1632,6 +1790,37 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
    * hint bag are in place for the constructor that reads them. Synchronous by contract: it runs inside the create-once stretch, which yields nowhere.
    */
   public onStreamingEstablish(derived: AdvertisedStreams): void {
+
+    // A camera on the multi-tier camera stack sets no channel preference, since the stack asks for each tier's stream itself, and dials no RTSP. It narrates at debug,
+    // and tells at info each native streaming quality list that departs from its default, naming the channels it offers or keeps running as a result, and the
+    // channel it records from where its recording quality departs from the catalog's default, which an option turned off does as well.
+    if(this.usesTierStack) {
+
+      this.narrateTierEstablish(derived);
+
+      const { alwaysOn, available, recorded } = this.hints.tierSelection;
+      const offered = offeredTierChannels({ channels: derived.profiles.map((profile) => profile.channel), selection: this.hints.tierSelection });
+      const recordedChannel = offered.find((entry) => entry.recorded)?.channel;
+      const defaultQuality = this.platform.featureOptions.valueDefault("Video.HKSV.Recording.Quality");
+
+      if(available.length < STREAM_QUALITY_TIERS.length) {
+
+        this.log.info("Native streaming is configured to offer only: %s.", offered.map(({ channel }) => channel.name).join(", "));
+      }
+
+      if(alwaysOn.length) {
+
+        this.log.info("Native streaming is configured to keep running: %s.",
+          offered.filter(({ keepRunning }) => keepRunning).map(({ channel }) => channel.name).join(", "));
+      }
+
+      if(recordedChannel && (recorded !== (STREAM_QUALITY_TIERS.find(({ choice }) => choice === defaultQuality)?.tier ?? null))) {
+
+        this.log.info("HomeKit Secure Video is configured to record from: %s.", recordedChannel.name);
+      }
+
+      return;
+    }
 
     // Inform users about our RTSP entry mapping, if we're debugging. Each channel's sizes are labeled once, with every rate the list offers them at.
     if(this.hasFeature("Debug.Video.Startup")) {
@@ -1676,8 +1865,21 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
         "It consumes more resources on both the Protect controller and the system running HBUP.");
     }
 
-    // Inform the user if they've selected the legacy snapshot API.
+    // Inform the user of their snapshot sources: the option gates the camera's own streams, its newest keyframe and its RTSP stream, ahead of the controller's snapshot
+    // API, which answers alone without it.
     this.announceFeature({ label: "Higher quality snapshots", option: "Video.HighResSnapshots" });
+  }
+
+  // Narrate, at debug, a camera's establishment on HAP-NodeJS's multi-tier camera stack: the channels it offers as tiers and the one it records from, each by its
+  // profile's name. Protected so the package camera narrates its own establishment through the same line.
+  protected narrateTierEstablish(derived: AdvertisedStreams): void {
+
+    const names = new Map(derived.profiles.map((profile) => [ profile.channel.id, profile.name ]));
+    const offered = offeredTierChannels({ channels: derived.profiles.map((profile) => profile.channel), selection: this.hints.tierSelection });
+    const recorded = offered.find((entry) => entry.recorded);
+
+    this.log.debug("Using HAP-NodeJS's multi-tier camera stack for this camera, streaming from %s and recording from %s [%s].",
+      offered.map(({ channel }) => names.get(channel.id)).join(", "), recorded ? names.get(recorded.channel.id) : "none", this.videoCodecName);
   }
 
   /* The camera family's registration HOST HOOK, called by the composed streaming capability directly after it registers this camera's CameraController. Registering a
@@ -1953,14 +2155,12 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
   // Configure MQTT capabilities of this camera.
   protected configureMqtt(): boolean {
 
-    // Return the RTSP URLs when requested.
-    this.subscribeGet(mqttTopics.rtsp.topic, mqttTopics.rtsp.label, (): string => {
+    // Publish the RTSP information of a camera that will stand on the single-tier camera stack. A camera that will stand on the multi-tier camera stack dials no RTSP
+    // and registers no topic for it, and the derivation that holds the single-tier camera stack registers it for one that falls back.
+    if(!this.derivesTierStack) {
 
-      // Grab all the available RTSP channels and return them as a JSON. The SRTP-enabled RTSPS URL is composed through the shared rtspUrl SSOT (secure by default) over
-      // the secure rtsps port - the same composer and host chain the streaming path uses, so the published catalog cannot drift from the URL FFmpeg actually connects to.
-      return JSON.stringify(Object.assign({}, ...this.fromRecord((config) => config.channels, []).filter(channel => channel.isRtspEnabled)
-        .map(channel => ({ [channel.name]: rtspUrl(channel, this.rtspHost, this.nvr.ufp.ports.rtsps) }))));
-    });
+      this.configureRtspMqtt();
+    }
 
     // Trigger snapshots when requested.
     this.subscribeSet(mqttTopics.snapshot.topic, mqttTopics.snapshot.label, (value: string) => {
@@ -1978,6 +2178,28 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     this.configureDoorbellRingMqtt();
 
     return true;
+  }
+
+  // Register the RTSP information MQTT subscription, exactly once, for a camera on the single-tier camera stack. homebridge-plugin-utils subscribe is not safe to call
+  // twice, and the registered-once guard prevents a double-subscription across the call sites (configureMqtt at setup, and every derivation that holds the
+  // single-tier camera stack). The guard is set only after the subscribe.
+  private configureRtspMqtt(): void {
+
+    if(this.#rtspMqttRegistered) {
+
+      return;
+    }
+
+    // Return the RTSP URLs when requested.
+    this.subscribeGet(mqttTopics.rtsp.topic, mqttTopics.rtsp.label, (): string => {
+
+      // Grab all the available RTSP channels and return them as a JSON. The SRTP-enabled RTSPS URL is composed through the shared rtspUrl SSOT (secure by default) over
+      // the secure rtsps port - the same composer and host chain the streaming path uses, so the published catalog cannot drift from the URL FFmpeg actually connects to.
+      return JSON.stringify(Object.assign({}, ...this.fromRecord((config) => config.channels, []).filter(channel => channel.isRtspEnabled)
+        .map(channel => ({ [channel.name]: rtspUrl(channel, this.rtspHost, this.nvr.ufp.ports.rtsps) }))));
+    });
+
+    this.#rtspMqttRegistered = true;
   }
 
   // Register the doorbell ring-trigger MQTT subscription, exactly once, when the camera is a Protect doorbell or the user enabled the doorbell trigger.
@@ -2046,6 +2268,9 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     // edge re-establishes a buffer an offline-at-startup reconcile could not - so this is deliberately NOT reachability-gated. The optional chain no-ops for a camera
     // whose streaming delegate has not been built yet, and the reconcile's own coalescing makes any sweep-driven extra call a harmless no-op.
     void this.stream?.timeshift?.reconcile();
+
+    // A delegate on the multi-tier camera stack restates the camera's source, which the camera's state is a term of.
+    this.stream?.noteSourceChanged?.();
   }
 
   // Wake the supervisor when the camera is reachable, and settle the reboot watch. Overrides the base to add the streaming-arm kick: on a reachable camera we reconcile
@@ -2055,12 +2280,25 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
 
     super.noteConnectionChanged();
 
+    // A delegate on the multi-tier camera stack restates the camera's source at every connection edge, the unhealthy one among them, which it states as recovering.
+    this.stream?.noteSourceChanged?.();
+
     if(this.isReachable) {
 
       void this.stream?.timeshift?.reconcile();
     }
 
     this.#reconcileRebootReturn();
+  }
+
+  // A delegate on the multi-tier camera stack restates the camera's source, which the camera's adoption is a term of. The package camera shares the record and is no
+  // device of the controller's own, so its note comes from here, as its codec note comes from this camera's codec observer.
+  public override noteMembershipChanged(): void {
+
+    super.noteMembershipChanged();
+
+    this.stream?.noteSourceChanged?.();
+    this.packageCamera?.noteMembershipChanged();
   }
 
   /**
@@ -2202,7 +2440,13 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
 
   // Find a direct-RTSP livestream configuration for a given target resolution, forwarded to the composed streaming capability that holds the advertised list and the
   // selection policy. A camera that has not acquired its capability advertises nothing, which is exactly the answer an empty list produces.
+  // A camera on the multi-tier camera stack dials no RTSP and answers nothing.
   public selectChannel(width: number, height: number, options: SelectChannelOptions): Nullable<ChannelProfile> {
+
+    if(this.usesTierStack) {
+
+      return null;
+    }
 
     return this.#streaming?.selectChannel(width, height, options) ?? null;
   }
@@ -2216,9 +2460,53 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
 
   // Whether this camera has an RTSP-enabled stream to draw a direct session from, forwarded to the composed streaming capability that holds the advertised list. A
   // camera that has not acquired its capability has published nothing yet, so it has nothing to dial - which is exactly what false says.
+  // A camera on the multi-tier camera stack dials no RTSP and has none.
   public get hasRtspStream(): boolean {
 
-    return this.#streaming?.hasRtspStream ?? false;
+    return !this.usesTierStack && (this.#streaming?.hasRtspStream ?? false);
+  }
+
+  // The codec the camera's record names, read non-throwing: a camera in the removal grace whose record has vanished reports null rather than throwing.
+  public get videoCodec(): Nullable<string> {
+
+    return this.fromRecord((config) => config.videoCodec, null);
+  }
+
+  // Whether this camera stands on HAP-NodeJS's multi-tier camera stack, the decision its first derivation that yielded profiles holds.
+  public get usesTierStack(): boolean {
+
+    return this.#tierStack === true;
+  }
+
+  /* The stack a derivation builds for: the decision the camera holds, or, while it holds none, whether it qualifies for the multi-tier camera stack as its record and
+   * its options read. It qualifies when the host's HAP-NodeJS carries the stack, its record names HEVC, the one codec the stack streams, it can back HomeKit Secure
+   * Video, since the stack needs the motion sensor that capability stands up, video cropping is off, since the stack crops nothing, and native streaming is on. Every
+   * term is read only while no decision is held, which is what keeps a camera on one stack for the run. Protected so the package camera's derivation reads the same
+   * rule over the record it shares, at its doorbell's options.
+   */
+  protected get derivesTierStack(): boolean {
+
+    return this.#tierStack ?? (this.#suitsTierStack && this.hasFeature("Video.Stream.Native"));
+  }
+
+  // Whether the camera meets every term of the multi-tier camera stack's rule but the native streaming option, which is where that option alone decides its stack.
+  get #suitsTierStack(): boolean {
+
+    return this.platform.carriesTierStack && (this.videoCodec === "h265") && this.isHksvCapable && !this.hasFeature("Video.Crop");
+  }
+
+  // Hold the stack a derivation that yields profiles was built for. The first such derivation decides, and every later one keeps the decision: a rebuild stays on
+  // the camera's stack and a camera whose record qualifies only later stays on the single-tier camera stack until a restart.
+  protected holdStackDecision(tierStack: boolean): void {
+
+    this.#tierStack ??= tierStack;
+  }
+
+  // Drop the multi-tier camera stack for the rest of the run, after the stack refused the camera's description. Its next derivation builds on the single-tier camera
+  // stack.
+  public dropTierStack(): void {
+
+    this.#tierStack = false;
   }
 
   // Utility property to return the camera's current video codec, formatted for display. Read non-throwing through the record: a camera in the removal grace whose record

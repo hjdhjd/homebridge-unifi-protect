@@ -159,4 +159,17 @@ describe("the settings page's option and category scoping across device models",
     assert.equal(validOptionCategory(SENSORS["UP Sense"], category("Motion")), true, "the motion category applies to a sensor with motion hardware");
     assert.equal(validOptionCategory(SENSORS["USL Entry"], category("Motion")), false, "the motion category does not apply to a sensor without it");
   });
+
+  // A codec gate reads the codec the camera's record names. The global and controller scopes, where no record is in view, offer the option whatever its gate.
+  test("an option gated on a codec is offered to a camera whose record names it, and not to a camera on another codec or one whose record names none", () => {
+
+    const native = option("Video", "Stream.Native");
+    const camera = (videoCodec?: string): ScopedDevice => ({ featureFlags: { hasMotionDetection: true }, modelKey: "camera", ...(videoCodec ? { videoCodec } : {}) });
+
+    assert.equal(validOption(camera("h265"), native), true, "an HEVC camera");
+    assert.equal(validOption(camera("h264"), native), false, "an H.264 camera");
+    assert.equal(validOption(camera(), native), false, "a record naming no codec");
+    assert.equal(validOption(undefined, native), true, "the global scope");
+    assert.equal(validOption({ modelKey: "nvr" }, native), true, "the controller scope");
+  });
 });

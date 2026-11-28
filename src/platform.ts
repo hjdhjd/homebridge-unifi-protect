@@ -15,6 +15,7 @@ import type { ProtectBase } from "./devices/device-base.ts";
 import { ProtectNvr } from "./nvr/nvr.ts";
 import type { ProtectOptions } from "./options.ts";
 import type { StreamingDelegateFactory } from "./media/stream-delegate.ts";
+import { carriesTierStack } from "./media/stream-tier-policy.ts";
 import ffmpegPath from "ffmpeg-for-homebridge";
 import { streamingDelegateFactory } from "./media/stream.ts";
 import { translateRetiredOptions } from "./options-retired.ts";
@@ -35,6 +36,9 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
 
   public accessories: ProtectAccessory[];
   public readonly api: API;
+
+  // Whether the host's HAP-NodeJS carries the multi-tier camera stack, read once at construction, since the host's HAP-NodeJS cannot change while the plugin runs.
+  public readonly carriesTierStack: boolean;
   // The owner standing behind each accessory, keyed by accessory UUID, held from the end of the owner's configure until the accessory is removed. A restored accessory
   // with no entry has nothing maintaining its values.
   readonly #claims = new Map<string, ProtectAccessoryOwner>();
@@ -61,6 +65,7 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
 
     this.accessories = [];
     this.api = api;
+    this.carriesTierStack = carriesTierStack(api.hap);
     this.clock = systemClock;
     this.controllers = [];
 
@@ -87,6 +92,12 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
 
       this.log.warn("Feature option entries from an earlier version of this plugin were translated automatically at startup. Open the plugin settings in the " +
         "Homebridge UI to migrate your configuration permanently.", { entries: retiredTranslation.translated });
+    }
+
+    // Say once that this Homebridge carries native HomeKit streaming, which every camera it suits then uses with nothing for the user to set.
+    if(this.carriesTierStack) {
+
+      this.log.info("Homebridge supports native HomeKit streaming. HEVC cameras will use it.");
     }
 
     // The plugin-side logging root. Debug is gated at global scope and emitted through warn; the other levels route to the Homebridge logger, which formats each
@@ -254,13 +265,20 @@ export class ProtectPlatform implements DynamicPlatformPlugin {
    * leaving a restored controller unable to answer them once registered; the exception is StreamingStatus, which HAP only ever writes, and which is how a restored camera
    * with nothing else to refuse shows No Response before its controller is registered. A characteristic HomeKit cannot write takes no write handler, because HAP's own
    * writes to one, StatusActive on a camera's sensors among them, arrive through the same entry point and must land whatever the accessory is answering.
+   *
+   * The services the multi-tier camera stack's controller owns stay out by the same rule, each named only where the host's HAP-NodeJS carries it, since a released
+   * HAP-NodeJS carries none of them. The operating-mode services stay out for a reason of their own: HAP-NodeJS serves the camera-wide operating-mode service through no
+   * handler of its own, as it serves the camera's own operating-mode service, and a handler here would refuse a write of HomeKit Camera Active while the owner reads
+   * unavailable, leaving the camera unable to be switched on or off while it is away.
    */
   private answerUnclaimed(accessory: ProtectAccessory): void {
 
     const { Characteristic: { ConfiguredName, Name, StreamingStatus }, HapStatusError, Service } = this.api.hap;
     const answering = notResponding({ errorClass: HapStatusError, unavailable: () => !this.#claims.get(accessory.UUID)?.isAvailable });
+    const tierServices = [ "CameraBufferManagement", "CameraCapabilities", "CameraClientCertificateManagement", "CameraGlobalOperatingMode", "CameraKeyManagement",
+      "CameraMotionZones", "CameraMultiTierRTPStreamManagement", "CameraWebRTCStreamManagement" ] as const;
     const controllerServices = [ Service.CameraRecordingManagement, Service.CameraRTPStreamManagement, Service.CameraOperatingMode, Service.DataStreamTransportManagement,
-      Service.Microphone, Service.Speaker ].map(({ UUID }) => UUID);
+      Service.Microphone, Service.Speaker, ...tierServices.filter((name) => name in Service).map((name) => Service[name]) ].map(({ UUID }) => UUID);
 
     for(const service of accessory.services.filter(({ UUID }) => UUID !== Service.AccessoryInformation.UUID)) {
 

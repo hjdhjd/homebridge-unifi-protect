@@ -8,14 +8,17 @@
  * answers, so the identity a controller is built for and the identity the reconcile checks it against cannot drift apart. The samplerate table walks the doorbell
  * axis. The recording audio format helpers are walked row by row: the format read from a description, the stand-in, the mapping between hertz and HomeKit's
  * recording rates in both directions, the advertisement a stream's format becomes, the copy-or-transcode match with each way it can fail, and the log rendering. The
- * video format read from a description is walked the same way.
+ * video format read from a description is walked the same way, the length a recording line renders is read by table against literal expectations, and the talkback
+ * classifier is read on each of its arms.
  */
-import { AudioRecordingCodecType, AudioRecordingSamplerate, AudioStreamingSamplerate } from "homebridge-plugin-utils";
-import { RECORDING_AUDIO_STAND_IN, controllerCapabilityAppeared, controllerIdentityOf, describeAudioFormat, livestreamAudioFormat, livestreamVideoFormat,
-  recordingAdvertisementOf, recordingAudioMatches, recordingSamplerateOf, sampleRateHzOf, streamingSamplerates } from "./stream-delegate.ts";
+import { AudioRecordingCodecType, AudioRecordingSamplerate, AudioStreamingSamplerate, HbpuAbortError } from "homebridge-plugin-utils";
+import { RECORDING_AUDIO_STAND_IN, controllerCapabilityAppeared, controllerIdentityOf, describeAudioFormat, isCleanTalkbackStop, livestreamAudioFormat,
+  livestreamVideoFormat, recordingAdvertisementOf, recordingAudioMatches, recordingLength, recordingSamplerateOf, sampleRateHzOf,
+  streamingSamplerates } from "./stream-delegate.ts";
 import { after, describe, test } from "node:test";
 import type { ControllerIdentity } from "./stream-delegate.ts";
 import { G2_PRO_CHANNELS } from "../camera.fixtures.ts";
+import { ProtectAbortedError } from "unifi-protect";
 import { ProtectStreamingDelegate } from "./stream.ts";
 import { TestStreamingDelegateFactory } from "../testing.helpers.ts";
 import assert from "node:assert/strict";
@@ -236,5 +239,42 @@ describe("the video format a stream describes", () => {
       "an unreadable first video track reads as nothing, though a readable one follows");
     assert.equal(livestreamVideoFormat({ tracks: [AAC] }), null, "an audio-only stream reads as nothing");
     assert.equal(livestreamVideoFormat({ tracks: [] }), null, "a stream with no tracks reads as nothing");
+  });
+});
+
+describe("the length a recording line renders (recordingLength)", () => {
+
+  test("raw seconds under a second, rounded seconds under a minute, minutes and seconds under an hour, and hours, minutes and seconds past it", () => {
+
+    const cases: { expected: ReturnType<typeof recordingLength>; label: string; seconds: number }[] = [
+
+      { expected: { time: "0.5", unit: "second" }, label: "under a second", seconds: 0.5 },
+      { expected: { time: "13", unit: "second" }, label: "under a minute, rounded", seconds: 12.6 },
+      { expected: { time: "1:05", unit: "minute" }, label: "over a minute", seconds: 65.4 },
+      { expected: { time: "01:02:05", unit: "hour" }, label: "over an hour", seconds: 3725.9 }
+    ];
+
+    for(const { expected, label, seconds } of cases) {
+
+      assert.deepEqual(recordingLength(seconds), expected, label);
+    }
+  });
+});
+
+describe("isCleanTalkbackStop - a clean talkback stop told from a fault", () => {
+
+  // The relayed two-way audio rows in stream-start.test.ts hold the signal's arm through a real session's stop. No row can raise unifi-protect's typed abort under a
+  // standing signal through the session, since the test factory's endpoint lookup always answers, and the decision is read directly instead: a controller connection
+  // disposed while a talkback connects ends it with that abort while the view's own signal stands.
+  test("unifi-protect's typed abort is a clean stop while the session's signal stands, any error is one once it has ended, and another error is a fault", () => {
+
+    const standing = new AbortController();
+    const ended = new AbortController();
+
+    ended.abort(new HbpuAbortError("shutdown"));
+
+    assert.equal(isCleanTalkbackStop(new ProtectAbortedError("An invented abort."), standing.signal), true, "a typed abort under a standing signal is a clean stop");
+    assert.equal(isCleanTalkbackStop(new Error("An invented fault."), ended.signal), true, "any rejection after the session's own teardown is a clean stop");
+    assert.equal(isCleanTalkbackStop(new Error("An invented fault."), standing.signal), false, "another error under a standing signal is a fault");
   });
 });

@@ -506,3 +506,74 @@ describe("the option reference's scope prose", () => {
     assert.equal(describeOptionScope({ default: false, description: "An unscoped option.", name: "Unscoped" }), undefined, "an option with no scope has no suffix");
   });
 });
+
+describe("the native streaming options", () => {
+
+  // Native streaming applies only to a camera that can back HomeKit Secure Video and streams HEVC, and the settings page offers the toggle on exactly those cameras.
+  test("Stream.Native opens the Video options as a default-on toggle gated on motion detection and HEVC", () => {
+
+    const entry = optionEntry("Video", "Stream.Native");
+
+    assert.equal(optionNames("Video")[0], "Stream.Native", "the toggle opens the Video options");
+    assert.ok(entry, "the toggle exists");
+    assert.equal(entry.default, true, "native streaming is on by default");
+    assert.deepEqual(entry.meta, { hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, "it shows on a camera with motion detection streaming HEVC");
+    assert.deepEqual([ entry.choices, entry.defaultValue, entry.group, entry.multiple ], [ undefined, undefined, undefined, undefined ], "and it is a plain toggle");
+  });
+
+  /* The offered and always-on qualities are pick-several lists over the stream-quality table, grouped under the toggle they refine and gated as it is. Every quality
+   * is offered by default, and none is kept running beyond the recorded one until the always-on list is turned on, which then selects every quality.
+   */
+  test("Stream.Available and Stream.AlwaysOn follow the toggle as grouped quality lists, the first on by default and the second off", () => {
+
+    const tiers = [ { label: "High", value: "High" }, { label: "Medium", value: "Medium" }, { label: "Low", value: "Low" } ];
+
+    assert.deepEqual(optionNames("Video").slice(0, 3), [ "Stream.Native", "Stream.Available", "Stream.AlwaysOn" ], "the lists follow the toggle");
+
+    for(const [ name, enabled ] of [ [ "Stream.Available", true ], [ "Stream.AlwaysOn", false ] ] as const) {
+
+      const entry = optionEntry("Video", name);
+
+      assert.ok(entry, "the " + name + " list exists");
+      assert.deepEqual(entry.choices, tiers, name + " offers every quality, labels and values alike");
+      assert.equal(entry.multiple, true, name + " is a list");
+      assert.equal(entry.defaultValue, ALL_CHOICES, name + " selects every quality when it applies with nothing chosen");
+      assert.equal(entry.default, enabled, name + (enabled ? " is on by default" : " is off by default"));
+      assert.equal(entry.group, "Stream.Native", name + " is grouped under the toggle");
+      assert.deepEqual(entry.meta, { cameraPath: "native", hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] },
+        name + " shows where the toggle shows, and applies to a camera streaming natively");
+    }
+  });
+
+  // The recorded quality closes the HomeKit Secure Video options as a pick-one over the same table, presetting High, and shows on a camera streaming HEVC.
+  test("Recording.Quality closes the HKSV options as a default-on single-quality choice presetting High", () => {
+
+    const entry = optionEntry("Video.HKSV", "Recording.Quality");
+
+    assert.equal(optionNames("Video.HKSV").at(-1), "Recording.Quality", "the option closes the HKSV options");
+    assert.ok(entry, "the option exists");
+    assert.deepEqual(entry.choices, [ { label: "High", value: "High" }, { label: "Medium", value: "Medium" }, { label: "Low", value: "Low" } ],
+      "the option offers every quality, labels and values alike");
+    assert.equal(entry.multiple, undefined, "the option holds one quality and is not a list");
+    assert.equal(entry.defaultValue, "High", "the option presets High");
+    assert.equal(entry.default, true, "and applies by default");
+    assert.equal(entry.group, undefined, "it is grouped under nothing");
+    assert.deepEqual(entry.meta, { cameraPath: "native", videoCodec: ["h265"] }, "it shows on a camera streaming HEVC, and applies to a camera streaming natively");
+  });
+
+  // Each list is held whole, in catalog order, which makes an option a later edit marks or unmarks show here.
+  test("the camera path names the options that apply to a camera streaming through FFmpeg alone, and those that apply to a camera streaming natively alone", () => {
+
+    const onPath = (path: string): string[] => Object.entries(featureOptions).flatMap(([ category, entries ]) => {
+
+      return entries.filter((entry) => entry.meta?.cameraPath === path).map((entry) => category + "." + entry.name);
+    });
+
+    assert.deepEqual(onPath("legacy"), [ "Audio.Filter.Noise", "Audio.Filter.Noise.FftNr", "Audio.Filter.Noise.HighPass", "Audio.Filter.Noise.LowPass",
+      "Audio.TwoWay.Direct", "Video.Transcode", "Video.Transcode.Bitrate", "Video.Transcode.HighLatency", "Video.Transcode.HighLatency.Bitrate", "Video.Rtsp.Only",
+      "Video.Crop", "Video.Crop.X", "Video.Crop.Y", "Video.Crop.Width", "Video.Crop.Height", "Video.Timeshift.Livestream", "Video.Timeshift.Only" ],
+    "the options that apply to a camera streaming through FFmpeg");
+    assert.deepEqual(onPath("native"), [ "Video.Stream.Available", "Video.Stream.AlwaysOn", "Video.HKSV.Recording.Quality" ],
+      "and the options that apply to a camera streaming natively");
+  });
+});
