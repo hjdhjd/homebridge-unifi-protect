@@ -154,6 +154,11 @@ export class ProtectSnapshot {
     // See if we have an image cached that we can use, if needed.
     const cachedSnapshot = this.cachedSnapshot;
 
+    // The FFmpeg options a controller image's crop pass runs over, read from the delegate before the acquisition first waits on anything. A rebuild can leave the camera
+    // on another delegate, or none, by the time the controller answers, and a crop pass that read the delegate then would be skipped, with the image served and cached
+    // uncropped.
+    const cropOptions = this.protectCamera.stream?.ffmpegOptions;
+
     // We request the snapshot to prioritize performance and quality of the image. The reason for this is that the Protect API constrains the quality level of snapshot
     // images and doesn't always produce them reliably. Fortunately, we have a few options. We retrieve snapshots by trying to use the following sources, in order:
     //
@@ -208,9 +213,9 @@ export class ProtectSnapshot {
       }
 
       // Snapshots from the Protect API need a standalone crop pass since they bypass the FFmpeg pipeline, where crop is applied as part of the filter chain.
-      if((snapAttempt.source === "api") && this.protectCamera.hints.crop) {
+      if((snapAttempt.source === "api") && this.protectCamera.hints.crop && cropOptions) {
 
-        snapAttempt.image = await this.cropSnapshot(snapAttempt.image, signal) ?? snapAttempt.image;
+        snapAttempt.image = await this.cropSnapshot(snapAttempt.image, cropOptions, signal) ?? snapAttempt.image;
       }
 
       // Cache the image before returning it.
@@ -485,13 +490,9 @@ export class ProtectSnapshot {
   }
 
   // Image snapshot crop handler for Protect API snapshots. The input is a JPEG image, so we use minimal FFmpeg options - the hardware video decoder flags and stream
-  // analysis options used in snapFromFfmpeg are unnecessary here since FFmpeg natively decodes JPEG without hardware assistance.
-  private async cropSnapshot(snapshot: Buffer, signal: AbortSignal): Promise<Nullable<Buffer>> {
-
-    if(!this.protectCamera.stream) {
-
-      return null;
-    }
+  // analysis options used in snapFromFfmpeg are unnecessary here since FFmpeg natively decodes JPEG without hardware assistance. The FFmpeg options are the ones the
+  // acquisition read as it began, and the crop reads no delegate itself, since the camera may be on another delegate, or none, by the time the image arrives.
+  private async cropSnapshot(snapshot: Buffer, ffmpegOptions: FfmpegOptions, signal: AbortSignal): Promise<Nullable<Buffer>> {
 
     // Crop the snapshot using FFmpeg with the crop filter, run once through the platform's exec process factory. The JPEG to crop is fed as canned stdin, and the
     // composed signal ties this pipeline to the acquisition deadline. Options we use are:
@@ -503,12 +504,12 @@ export class ProtectSnapshot {
     // -f image2pipe        Specifies the output format to use a pipe, since we are outputting to stdout and want to consume the data directly.
     // -c:v mjpeg           Specify the MJPEG encoder to get a JPEG file.
     // pipe:1               Output the cropped snapshot to standard output.
-    const ffmpeg = this.protectCamera.platform.execProcessFactory.create(this.protectCamera.stream.ffmpegOptions, { args: [
+    const ffmpeg = this.protectCamera.platform.execProcessFactory.create(ffmpegOptions, { args: [
 
       "-hide_banner",
       "-nostats",
       "-i", "pipe:0",
-      "-filter:v", this.protectCamera.stream.ffmpegOptions.cropFilter,
+      "-filter:v", ffmpegOptions.cropFilter,
       "-f", "image2pipe",
       "-c:v", "mjpeg",
       "pipe:1"

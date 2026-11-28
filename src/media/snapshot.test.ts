@@ -856,6 +856,34 @@ describe("ProtectSnapshot's FFmpeg runs - the command, the input and what each e
       await endPendingProcesses([rig.exec]);
     });
 
+  // The crop is built over the FFmpeg options the acquisition read as it began...a camera between one delegate and the next still crops the controller's image.
+  test("a controller image on a cropping camera is still cropped when the camera's delegate is gone by the time the controller answers", async () => {
+
+    const rig = arrangeFfmpegSnapshot({ crop: true });
+
+    // The controller answers only once the camera has let its delegate go, which is where a rebuild leaves a camera for a time.
+    rig.host.snapshotFromController = (): Promise<Buffer> => {
+
+      rig.host.stream = undefined;
+
+      return Promise.resolve(CONTROLLER_IMAGE);
+    };
+
+    const acquisition = acquire(rig);
+    const run = await runAt(rig, 0, "the crop's FFmpeg run");
+
+    assert.equal(run.options, rig.stream.ffmpegOptions, "the crop is built over the FFmpeg options of the delegate the acquisition began on");
+    assert.deepEqual(run.init.args, [ "-hide_banner", "-nostats", "-i", "pipe:0", "-filter:v", "crop=320:240:16:8", "-f", "image2pipe", "-c:v", "mjpeg", "pipe:1" ],
+      "the exact command, with that delegate's crop filter");
+
+    run.process.writeStdout(CROPPED_IMAGE);
+    run.process.exit({ exitCode: 0, exitSignal: null });
+
+    assert.ok((await answered(acquisition))?.equals(CROPPED_IMAGE), "the cropped image is the snapshot");
+
+    await endPendingProcesses([rig.exec]);
+  });
+
   test("a crop that fails logs the crop's error once, answers the uncropped image, and never logs the quiet sentence", async () => {
 
     const rig = arrangeFfmpegSnapshot({ crop: true });
