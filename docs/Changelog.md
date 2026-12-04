@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## 8.5.1 (2026-12-04)
+  * **Note: native streaming now requires Homebridge 2.6.0-beta.6 or later.**
+  * Behavior change: cameras that stream natively now stream on demand by default. Apple's modern camera support in iOS 27 records at several quality levels at once, which gives you a better viewing experience, particularly on cellular, and HBUP now records every channel you make available in `Video.Stream.Available`. Keeping all of those streams running all the time would triple the load on your Protect controller, especially with several cameras...instead, HBUP starts a camera's channels only when HomeKit records an event or you open a live view, and it responds very quickly when it does. If you really want to, `Video.Stream.Timeshift` keeps the channels you choose streaming all the time, for footage from before an event and faster live views. My recommendation is to keep the defaults...try it without timeshifting first and see.
+  * Improvement: webUI refinements to make selecting streams and timeshifting more elegant.
+  * Housekeeping.
+
 ## 8.5.0 (2026-11-28)
   * New feature: native HomeKit streaming and recording. Apple modernized HomeKit's camera support in iOS 27, and HBUP now takes full advantage of it...HomeKit gets each camera's own HEVC video exactly as the camera sends it, for live views and HomeKit Secure Video recordings alike, and the picture is noticeably better for it. It's a massive performance improvement, too. HBUP no longer transcodes through FFmpeg for these cameras, which takes almost all of the streaming and recording load off your Homebridge server. There's nothing to set up...on Homebridge 2.6.0-beta.1 or later, a camera that uses HEVC in Protect and has motion detection switches over on its own, the log tells you at startup when your Homebridge supports it, and every other camera keeps working exactly as it does today. Two-way audio, the status light, night vision, and doorbell package cameras all work with it. A camera with video cropping turned on stays on FFmpeg, since native streaming can't crop.
   * New feature: feature options for native streaming. `Video.Stream.Native` turns it off for a camera, `Video.Stream.Available` chooses which stream qualities HomeKit is offered, `Video.Stream.AlwaysOn` keeps the qualities you choose running so their live views start instantly...most of you won't need it...and `Video.HKSV.Recording.Quality` chooses which quality HomeKit Secure Video records from.
