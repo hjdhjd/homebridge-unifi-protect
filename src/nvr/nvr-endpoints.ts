@@ -1,6 +1,6 @@
 /* Copyright(C) 2017-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
- * nvr-endpoints.ts: The walk over every HomeKit device endpoint a controller manages, and the active-recording count taken over it.
+ * nvr-endpoints.ts: The walk over every HomeKit device endpoint a controller manages, and the recording reads taken over it.
  *
  * A package camera hangs off the doorbell capability composed on its parent camera rather than off the controller's configured devices, so every controller-wide push
  * or read walks the endpoints this module yields instead of hand-fanning the package at each site, and the controller root and its test double count active
@@ -59,4 +59,25 @@ export function countActiveHksvRecordings(devices: ReadonlyMap<string, ProtectDe
   }
 
   return countActiveRecordingViews(views);
+}
+
+/**
+ * Whether any camera view a controller manages has HomeKit Secure Video recording turned on, which is what decides whether the controller tells the event footage pause
+ * when its connection is lost. Package cameras count alongside their parents, since the endpoints walk yields each package camera right after its parent.
+ *
+ * @param devices - The controller's configured devices.
+ *
+ * @returns `true` when any camera view has recording turned on, `false` otherwise.
+ */
+export function hasRecordingEnabled(devices: ReadonlyMap<string, ProtectDevices>): boolean {
+
+  for(const device of deviceEndpoints(devices)) {
+
+    if((device instanceof ProtectCamera) && (device.stream?.isRecordingEnabled ?? false)) {
+
+      return true;
+    }
+  }
+
+  return false;
 }

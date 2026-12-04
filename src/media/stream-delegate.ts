@@ -11,12 +11,13 @@
  */
 import { AudioRecordingCodecType, AudioRecordingSamplerate, AudioStreamingSamplerate } from "homebridge-plugin-utils";
 import type { CameraController, SnapshotRequest, SnapshotRequestCallback } from "homebridge";
-import type { FfmpegOptions, Nullable } from "homebridge-plugin-utils";
+import type { FfmpegOptions, HomebridgePluginLogging, Nullable } from "homebridge-plugin-utils";
+import type { LivestreamHostOptions, ProtectCameraHost } from "./camera-host.ts";
 import { ProtectReservedNames, isPackageCameraContext } from "../types.ts";
 import type { AdvertisedStreams } from "../devices/cameras/camera.ts";
+import type { ChannelProfile } from "./resolution.ts";
 import type { LivestreamDescription } from "unifi-protect";
 import { ProtectAbortedError } from "unifi-protect";
-import type { ProtectCameraHost } from "./camera-host.ts";
 import type { ProtectRecordingDelegate } from "./record.ts";
 import type { ProtectTimeshiftSupervisor } from "./timeshift-supervisor.ts";
 import type { SnapshotSource } from "./timeshift.ts";
@@ -189,26 +190,36 @@ export function describeAudioFormat(format: LivestreamAudioFormat): string {
 }
 
 /* The sentences every streaming delegate writes, each declared once: a camera says the same thing in the same words whichever delegate serves it. Each is a whole
- * log line or a format string whose arguments its writer supplies.
+ * log line, a format string whose arguments its writer supplies, or a reason one of those lines carries.
  */
 export const DELEGATE_LINES = {
 
   // A live view starting on a camera whose audio is off or that has no microphone.
   audioDisabled: "Audio support disabled.",
 
-  // The acknowledgment of HomeKit Secure Video recording: the hardware marker, the channel's name, the codec label, the size recorded and the bitrate.
-  recordingAcknowledged: "HKSV: %s%s [%s], recording %s at %s.",
+  // The acknowledgment of HomeKit Secure Video recording: the marker that leads it where one applies, the hardware encoder's or a timeshifted recorded channel's, the
+  // channel's name, the codec label, and the size and bitrate of the event footage.
+  recordingAcknowledged: "HKSV: %s%s [%s], event footage at %s, %s.",
 
-  // A recording HomeKit asked for while the camera is away, and its close once the recorded stream runs again.
-  recordingDeferred: "HomeKit Secure Video event recording is deferred until the camera is online.",
-  recordingDisabled: "Disabling HomeKit Secure Video event recording.",
+  // HomeKit turning recording off for the camera.
+  recordingDisabled: "HKSV: HomeKit turned off event recording for this camera.",
 
-  // A recording that ended before HomeKit finished with it: the reason, and the telemetry that follows it when it is enabled.
-  recordingEndedEarly: "HKSV recording event ended early: %s%s",
+  // Event footage sent to HomeKit that ended before HomeKit finished with it: the reason, and the telemetry that follows it when it is enabled.
+  recordingEndedEarly: "HKSV: event footage ended early. %s%s",
 
-  // The reason a recording ended because HomeKit stopped allowing it.
-  recordingNotAllowed: "HomeKit stopped allowing the camera to record, as it does when the camera is turned off in the Home app.",
-  recordingResumed: "HomeKit Secure Video event recording has started now that the camera is online.",
+  // The reason the ended-early line gives for an end whose reason we do not recognize.
+  recordingEndedUnrecognized: "HomeKit did not report a reason we recognize.",
+
+  // Event footage that stopped because HomeKit stopped allowing the camera to record, and the telemetry that follows it when it is enabled.
+  recordingNotAllowed: "HKSV: stopped sending event footage. HomeKit no longer allows this camera to record.%s",
+
+  // Event footage HomeKit asks for while the camera or its controller is away, paused for the one or the other, and its return once the camera can record again.
+  recordingPausedCamera: "HKSV: event footage is unavailable until the camera is back online.",
+  recordingPausedController: "HKSV: event footage is unavailable until the Protect controller is reachable again.",
+  recordingResumed: "HKSV: event footage is available again.",
+
+  // The reason the ended-early line gives for a recording HomeKit stopped waiting on.
+  recordingTimedOut: "The request timed out.",
 
   // A recording sent to HomeKit in full, its length and the unit it is counted in.
   recordingTransmitted: "HKSV: transmitted a %s %s recording to HomeKit.",
@@ -221,6 +232,87 @@ export const DELEGATE_LINES = {
   talkbackOpenFailed: "Unable to connect to the return audio channel: %s.",
   talkbackStopped: "The talkback connection was stopped."
 } as const;
+
+/**
+ * Why HomeKit Secure Video event footage is paused for a camera, which decides how the pause and its resume are told. `controller` is the Protect controller out of
+ * reach, which the controller tells once for every camera, so each camera's own lines go to debug. `camera` is the camera offline while its controller is reachable.
+ * `connection` is a controller the plugin can still vouch for whose connection is unhealthy, which the controller's own line does not tell, so the camera tells it in
+ * the controller's words.
+ */
+export type RecordingPauseCause = "camera" | "connection" | "controller";
+
+/**
+ * A camera's event footage pause, latched as its episode opens and again as a pause the controller's absence opened becomes the camera's: its cause, and whether the
+ * controller expected the disruption then. The resume lands after the disruption has passed, which is why the pause is latched rather than read again. A quiet pause, one
+ * inside a disruption the controller expected, is told at debug whatever its cause, because the controller-level narration already covers an expected disruption.
+ */
+export interface RecordingPause {
+
+  cause: RecordingPauseCause;
+  quiet: boolean;
+}
+
+/**
+ * Read why event footage is paused for a camera that cannot serve it: the controller first, since a controller out of reach leaves every camera's own state stale,
+ * then the camera's own record.
+ *
+ * @param host - The camera whose event footage is paused.
+ *
+ * @returns The cause the pause is told by.
+ */
+export function recordingPauseCause(host: Pick<ProtectCameraHost, "isOnline" | "nvr">): RecordingPauseCause {
+
+  if(!host.nvr.isAvailable) {
+
+    return "controller";
+  }
+
+  return host.isOnline ? "connection" : "camera";
+}
+
+/**
+ * Read a camera's event footage pause as it stands, for its episode to latch: its cause, and whether the controller expects the disruption at this moment.
+ *
+ * @param host - The camera whose event footage is paused.
+ *
+ * @returns The pause to latch.
+ */
+export function readRecordingPause(host: Pick<ProtectCameraHost, "isOnline" | "nvr">): RecordingPause {
+
+  return { cause: recordingPauseCause(host), quiet: host.nvr.isDisruptionExpected };
+}
+
+/**
+ * Write a camera's event footage pause, or its resume, as its latched pause tells it. A quiet pause and a pause the controller tells for every camera are each written
+ * at debug, their resumes with them. Any other pause is written at warn, in the camera's words or the controller's, and its resume at info.
+ *
+ * @param options       - What to write.
+ * @param options.edge  - Whether the footage paused or resumed.
+ * @param options.log   - The camera's log.
+ * @param options.pause - The pause its episode latched.
+ */
+export function writeRecordingPause(options: { edge: "paused" | "resumed"; log: HomebridgePluginLogging; pause: RecordingPause }): void {
+
+  const { edge, log, pause: { cause, quiet } } = options;
+  const line = (edge === "resumed") ? DELEGATE_LINES.recordingResumed :
+    ((cause === "camera") ? DELEGATE_LINES.recordingPausedCamera : DELEGATE_LINES.recordingPausedController);
+
+  if(quiet || (cause === "controller")) {
+
+    log.debug(line);
+
+    return;
+  }
+
+  if(edge === "resumed") {
+
+    log.info(line);
+
+    return;
+  }
+
+  log.warn(line);
+}
 
 /**
  * Classify a talkback teardown as a clean stop rather than a fault: either the session's own AbortController fired (our own teardown), or unifi-protect's typed
@@ -302,6 +394,18 @@ export function lightPackageFlashlight(host: ProtectCameraHost): boolean {
   return true;
 }
 
+/**
+ * The livestream a snapshot opens when its delegate holds no fresh keyframe: the channel to ask for and the options to ask with. The snapshot adds the signal its
+ * attempt runs under. The options carry no urgency, because the pool recovers a stalled session at the most urgent of its subscribers, and a snapshot that holds a
+ * session for a few seconds must never override the recovery of the stream it joined. Nor do they carry the buffer mark, so the RTSP-debug feed never serves a
+ * snapshot.
+ */
+export interface SnapshotLivestream {
+
+  readonly channelProfile: ChannelProfile;
+  readonly options: Omit<LivestreamHostOptions, "bufferBacked" | "signal" | "urgency">;
+}
+
 /* The surface consumers read off this.stream - the exact set grounded across camera, camera-package, record, and snapshot (no more, no less). The production
  * implementation is ProtectStreamingDelegate; a test substitutes a stub. Properties are listed alphabetically.
  *
@@ -346,9 +450,6 @@ export interface StreamingDelegate {
   // one that is not leaves this out.
   noteSourceChanged?(): void;
 
-  // The current FFmpeg probesize, self-tuned upward after a probesize-estimation failure and read by the delegate's next spawn, where the delegate tunes one.
-  readonly probesize?: number;
-
   // Clear any self-tuned probesize override, returning the next spawn to the configured default, where the delegate tunes one.
   resetProbesizeOverride?(): void;
 
@@ -356,9 +457,13 @@ export interface StreamingDelegate {
   // to reset - so a caller that pairs this with another teardown never needs to track whether it has already run.
   shutdown(): void;
 
+  // The livestream a snapshot opens when this delegate holds no fresh keyframe, or null when the delegate has no channel to ask for. Each delegate names the stream
+  // its own owner asks for, asked the same way, so a snapshot joins a session that is establishing or running rather than opening a second one beside it.
+  snapshotLivestream(): Nullable<SnapshotLivestream>;
+
   // The camera's standing-buffer supervision interface: the timeshift supervisor that owns the standing buffer's lifecycle, which stands for every camera and reads null
-  // in the test stub alone. The controller-disconnect and camera-teardown paths reach through this to shut supervision down terminally, and the snapshot and
-  // livestream paths read the supervised buffer through it.
+  // in the test stub alone. The controller-disconnect and camera-teardown paths reach through this to shut supervision down terminally, the camera hands it each
+  // change of the controller's connection, and the snapshot and livestream paths read the supervised buffer through it.
   timeshift: Nullable<ProtectTimeshiftSupervisor>;
 }
 

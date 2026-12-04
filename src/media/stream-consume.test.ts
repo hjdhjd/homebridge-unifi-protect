@@ -291,7 +291,7 @@ describe("a buffer-backed live view's input to FFmpeg", () => {
 
     await settle();
 
-    assert.equal(logCount(rig.logEntries, "error", "Live streaming aborted: the livestream API delivered its first segment before the initialization segment."), 1,
+    assert.equal(logCount(rig.logEntries, "error", "The livestream stopped. The Protect controller sent video before the stream's setup data."), 1,
       "the missing header is logged as an error");
     assert.equal(rig.stdin.writableEnded, true, "FFmpeg's stdin is ended");
     assert.equal(rig.finished(), true, "the consumer returned");

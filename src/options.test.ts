@@ -12,10 +12,10 @@
  * One entry is guarded by its ABSENCE. Log.Debug is deliberately undeclared: it resolves at every scope through the engine's unrestricted walk for an option the
  * catalog does not know, the same mechanism the undocumented Debug.* namespace rides, and declaring it would surface it in the webUI and the generated documentation.
  */
+import { ALL_CHOICES, buildCatalogIndex } from "homebridge-plugin-utils";
 import { PROTECT_DOORBELL_RING_DELAY, PROTECT_MQTT_TOPIC } from "./settings.ts";
 import { SMART_DETECT_TYPES, describeOptionScope, featureOptionCategories, featureOptions, smartDetectLabel } from "./options.ts";
 import { describe, test } from "node:test";
-import { ALL_CHOICES } from "homebridge-plugin-utils";
 import type { FeatureOptionEntry } from "homebridge-plugin-utils";
 import type { ProtectOptionMeta } from "./options.ts";
 import assert from "node:assert/strict";
@@ -521,16 +521,16 @@ describe("the native streaming options", () => {
     assert.deepEqual([ entry.choices, entry.defaultValue, entry.group, entry.multiple ], [ undefined, undefined, undefined, undefined ], "and it is a plain toggle");
   });
 
-  /* The offered and always-on qualities are pick-several lists over the stream-quality table, grouped under the toggle they refine and gated as it is. Every quality
-   * is offered by default, and none is kept running beyond the recorded one until the always-on list is turned on, which then selects every quality.
+  /* The offered and timeshift qualities are pick-several lists over the stream-quality table, grouped under the toggle they refine and gated as it is. Every quality
+   * is offered by default, and none feeds a timeshift buffer until the timeshift list is turned on, which then selects every quality.
    */
-  test("Stream.Available and Stream.AlwaysOn follow the toggle as grouped quality lists, the first on by default and the second off", () => {
+  test("Stream.Available and Stream.Timeshift follow the toggle as grouped quality lists, the first on by default and the second off", () => {
 
     const tiers = [ { label: "High", value: "High" }, { label: "Medium", value: "Medium" }, { label: "Low", value: "Low" } ];
 
-    assert.deepEqual(optionNames("Video").slice(0, 3), [ "Stream.Native", "Stream.Available", "Stream.AlwaysOn" ], "the lists follow the toggle");
+    assert.deepEqual(optionNames("Video").slice(0, 3), [ "Stream.Native", "Stream.Available", "Stream.Timeshift" ], "the lists follow the toggle");
 
-    for(const [ name, enabled ] of [ [ "Stream.Available", true ], [ "Stream.AlwaysOn", false ] ] as const) {
+    for(const [ name, enabled ] of [ [ "Stream.Available", true ], [ "Stream.Timeshift", false ] ] as const) {
 
       const entry = optionEntry("Video", name);
 
@@ -545,20 +545,47 @@ describe("the native streaming options", () => {
     }
   });
 
-  // The recorded quality closes the HomeKit Secure Video options as a pick-one over the same table, presetting High, and shows on a camera streaming HEVC.
-  test("Recording.Quality closes the HKSV options as a default-on single-quality choice presetting High", () => {
+  // Each native streaming option is described in the owner's words, written out here so that a changed word in the catalog fails this row.
+  test("the native streaming options are described in the owner's words", () => {
 
-    const entry = optionEntry("Video.HKSV", "Recording.Quality");
+    for(const [ category, name, description ] of [
 
-    assert.equal(optionNames("Video.HKSV").at(-1), "Recording.Quality", "the option closes the HKSV options");
-    assert.ok(entry, "the option exists");
-    assert.deepEqual(entry.choices, [ { label: "High", value: "High" }, { label: "Medium", value: "Medium" }, { label: "Low", value: "Low" } ],
-      "the option offers every quality, labels and values alike");
-    assert.equal(entry.multiple, undefined, "the option holds one quality and is not a list");
-    assert.equal(entry.defaultValue, "High", "the option presets High");
-    assert.equal(entry.default, true, "and applies by default");
-    assert.equal(entry.group, undefined, "it is grouped under nothing");
-    assert.deepEqual(entry.meta, { cameraPath: "native", videoCodec: ["h265"] }, "it shows on a camera streaming HEVC, and applies to a camera streaming natively");
+      [ "Video", "Stream.Native", "Stream and record this camera natively in HomeKit, with no transcoding. Requires HEVC, Homebridge 2.6.0-beta.1 or later, " +
+        "and cropping disabled." ],
+      [ "Video", "Stream.Available", "Stream and record the selected channels in HomeKit." ],
+      [ "Video", "Stream.Timeshift", "Keep the selected channels streaming all the time, for footage from before an event and faster live views." ]
+    ] as const) {
+
+      assert.equal(optionEntry(category, name)?.description, description, category + "." + name + " is described in the owner's words");
+    }
+  });
+
+  // A camera streaming natively records every channel it has available, which the available list decides, and HomeKit Secure Video's options carry no quality.
+  test("HomeKit Secure Video's options declare no recording quality, and keep the recording switch", () => {
+
+    assert.equal(optionEntry("Video.HKSV", "Recording.Quality"), undefined, "the catalog declares no recording quality option");
+    assert.deepEqual(optionNames("Video.HKSV"), [ "StatusLedIndicator", "Recording.Switch" ], "and the category's options stand as they were beside it");
+  });
+
+  /* The settings page lays the available and timeshift lists out as one table over the stream-quality choices, in the owner's words, and the available list always
+   * includes the timeshift list's selection, a rule the page shows and the camera applies as it reads its options. HBPU's catalog build refuses a table or a link it
+   * cannot lay out, and the index it builds carries the table and the link.
+   */
+  test("the Video category lays the available and timeshift lists out as one table, and the available list includes the timeshift list", () => {
+
+    assert.deepEqual(featureOptionCategories.find(({ name }) => name === "Video")?.tables, [{ columns: [ { label: "Available", option: "Stream.Available" },
+      { label: "Timeshift", option: "Stream.Timeshift" } ], description: "Choose the channels HomeKit can use, and which of them to timeshift. " +
+        "Timeshifting is off by default. HBUP responds very quickly on demand, and each channel you timeshift adds load on your Protect controller.",
+    rowLabel: "Channel" }], "one table, its caption, row heading and column headings in the owner's words");
+    assert.deepEqual(featureOptionCategories.filter(({ tables }) => tables !== undefined).map(({ name }) => name), ["Video"], "and no other category declares one");
+    assert.equal(optionEntry("Video", "Stream.Available")?.includes, "Stream.Timeshift", "the available list includes the timeshift list");
+    assert.deepEqual(Object.values(featureOptions).flat().filter((entry) => entry.includes !== undefined).map(({ name }) => name), ["Stream.Available"],
+      "and no other option declares a link of its kind");
+
+    const index = buildCatalogIndex(featureOptionCategories, featureOptions);
+
+    assert.deepEqual(Object.keys(index.tableColumns), [ "video.stream.available", "video.stream.timeshift" ], "HBPU's catalog build lays each list out in the table");
+    assert.deepEqual({ ...index.includedOptions }, { "video.stream.available": "Video.Stream.Timeshift" }, "and composes the link to the timeshift list");
   });
 
   // Each list is held whole, in catalog order, which makes an option a later edit marks or unmarks show here.
@@ -573,7 +600,6 @@ describe("the native streaming options", () => {
       "Audio.TwoWay.Direct", "Video.Transcode", "Video.Transcode.Bitrate", "Video.Transcode.HighLatency", "Video.Transcode.HighLatency.Bitrate", "Video.Rtsp.Only",
       "Video.Crop", "Video.Crop.X", "Video.Crop.Y", "Video.Crop.Width", "Video.Crop.Height", "Video.Timeshift.Livestream", "Video.Timeshift.Only" ],
     "the options that apply to a camera streaming through FFmpeg");
-    assert.deepEqual(onPath("native"), [ "Video.Stream.Available", "Video.Stream.AlwaysOn", "Video.HKSV.Recording.Quality" ],
-      "and the options that apply to a camera streaming natively");
+    assert.deepEqual(onPath("native"), [ "Video.Stream.Available", "Video.Stream.Timeshift" ], "and the options that apply to a camera streaming natively");
   });
 });

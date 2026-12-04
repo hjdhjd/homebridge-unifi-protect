@@ -4,25 +4,25 @@
  *
  * This module is the home for all of the controller root's pure decision logic, separated from the ProtectNvr composition root that acts on it. It holds the
  * startup-resilient connect retry policy and its reading of a failed connect, the version floor's comparison, the request-outcome classifier that feeds NvrHealth,
- * induced-disruption and reboot-recency gating, the induced-reboot resume decision, the per-episode livestream-recovery quiet latch, the scheduled-reboot deferral
- * decision with its initial-delay arithmetic and its recording-count rule, the span a scheduled reboot is expected to return within, the removal-stability arithmetic,
- * the rule that resolves the address override the cameras' RTSP URLs are composed against, and the reads of the controller's device inventory out of its state store.
- * Each is a pure function of its inputs. They live here, in a dependency-light leaf, rather than inside the ProtectNvr composition root, for the same reason
- * unifi-protect keeps its reducer pure and apart from its client and the plugin keeps the NvrHealth reducer apart from its event-sink wrapper: a decision separated from
- * the effect it drives is independently testable, and the test is the proof the separation is real. ProtectNvr transitively imports the entire device and media graph
- * (cameras, streaming, snapshots); a pure predicate should never have to stand that up to be exercised. This module imports only what its decisions read -
- * unifi-protect's error classes and its readings of a controller refusal and of a refused sign-in, its recovery and refusal schedules, its reboot anticipation window
- * and its device-collection keys, homebridge-plugin-utils' transport fault table and its error and URL-host formatters, and the plugin's own minimum Protect version -
- * so it loads and tests in isolation.
+ * induced-disruption and reboot-recency gating, the induced-reboot resume decision, the livestream episode latch and the grouping of livestream interruptions told
+ * together, the scheduled-reboot deferral decision with its initial-delay arithmetic and its recording-count rule, the span a scheduled reboot is expected to return
+ * within, the removal-stability arithmetic, the rule that resolves the address override the cameras' RTSP URLs are composed against, and the reads of the controller's
+ * device inventory out of its state store. Each is a pure function of its inputs. They live here, in a dependency-light leaf, rather than inside the ProtectNvr
+ * composition root, for the same reason unifi-protect keeps its reducer pure and apart from its client and the plugin keeps the NvrHealth reducer apart from its
+ * event-sink wrapper: a decision separated from the effect it drives is independently testable, and the test is the proof the separation is real. ProtectNvr transitively
+ * imports the entire device and media graph (cameras, streaming, snapshots); a pure predicate should never have to stand that up to be exercised. This module imports
+ * only what its decisions read - unifi-protect's error classes and its readings of a controller refusal and of a refused sign-in, its recovery and refusal schedules, its
+ * reboot anticipation window and its device-collection keys, homebridge-plugin-utils' transport fault table and its error and URL-host formatters, and the plugin's own
+ * minimum Protect version and livestream grouping spans - so it loads and tests in isolation.
  */
 import type { ConnectionState, ProtectDeviceConfig, StateStore } from "unifi-protect";
 import { DEVICE_COLLECTION_KEYS, PROTECT_REBOOT_ANTICIPATION_WINDOW_MS, PROTECT_RECOVERY_BACKOFF_KNOWN_MS, PROTECT_RECOVERY_BACKOFF_UNKNOWN_MS,
   PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS, PROTECT_RECOVERY_STEADY_INTERVAL_MS, ProtectAuthorizationError, ProtectBootstrapError, ProtectConfigurationError, ProtectError,
   ProtectProtocolError, ProtectRequestError, isControllerRefusal, isSignInRefusal } from "unifi-protect";
 import type { Nullable, RetryBackoff, TransportFailureKind } from "homebridge-plugin-utils";
+import { PROTECT_LIVESTREAM_GROUP_STRAGGLER_MS, PROTECT_LIVESTREAM_GROUP_WINDOW_MS, PROTECT_MINIMUM_MAJOR_VERSION } from "../settings.ts";
 import { classifyTransportError, connectionFaultLevel, formatErrorMessage, formatUrlHost } from "homebridge-plugin-utils";
 import type { NvrPhase } from "./nvr.ts";
-import { PROTECT_MINIMUM_MAJOR_VERSION } from "../settings.ts";
 
 /**
  * Why a retried connect attempt failed, the tag a caller's repeat-demoting log compares with the one it remembers: every kind the transport classifier names, and what
@@ -266,63 +266,439 @@ export function shouldResumeFromInducedReboot(options: { from: ConnectionState; 
 }
 
 /**
- * Create a per-episode livestream-recovery quiet-classification latch. A livestream recovery episode opens (interruption) and later closes (recovery) on two independent
- * unifi-protect library events; the recovery edge cannot read the controller phase reliably (the controller has already returned), so it must consult what the
- * interruption edge recorded. What it records is `quiet` - whether the episode should be logged quietly (the reboot-tail-or-induced case) rather than at warn (a
- * genuine single-camera drop). Keyed by the library's livestream pool `key` (one slot per concurrent session, not per camera). The owner records at interruption and
- * consumes at both episode terminals - the recovery, which reads the classification, and the stream's end, which drains the slot without reading it - so the
- * ledger holds only episodes in flight; `forgetCamera` reclaims any entries a camera removed mid-episode left behind. The Map is owned here, never exposed -
- * mirroring createConnectRetryPolicy's encapsulated state.
+ * The end of one camera's livestream episode, which the episode latch answers as the camera's last open stream leaves it.
  *
- * An episode also holds a narration for its recovery. A stream that changes how it reaches the controller while it is recovering has nothing to report until it is
- * back, and nothing at all when it ends instead, which is why `holdNarration` keeps the line on the open episode and the recovery's read hands it back. A key with
- * no open episode holds nothing and answers false, and its caller says the line at once.
+ * @property cameraId   - The camera whose episode ended.
+ * @property downtimeMs - The longest time any of the camera's streams was down, among those that recovered, or null where every one ended without recovering.
+ * @property narrations - The lines each recovered stream held for its recovery, in the order the streams recovered.
+ * @property quiet      - Whether the episode was expected, as the camera's first interrupted stream recorded it.
+ */
+export interface LivestreamCameraEnd {
+
+  readonly cameraId: string;
+  readonly downtimeMs: Nullable<number>;
+  readonly narrations: readonly (() => void)[];
+  readonly quiet: boolean;
+}
+
+// One camera's open episode in the latch: the streams it holds open, the longest downtime among those that recovered, the lines they held, and its classification.
+interface LatchedCamera {
+
+  readonly cameraId: string;
+  downtimeMs: Nullable<number>;
+  readonly keys: Set<string>;
+  readonly narrations: (() => void)[];
+  readonly quiet: boolean;
+}
+
+/**
+ * Create the livestream episode latch, the ledger of the streams a recovery episode holds open, folded into one episode per camera. A stream's episode opens at its
+ * interruption and closes at its recovery or its end, on independent unifi-protect events, and the recovery edge cannot read the controller phase reliably (the
+ * controller has already returned), so it reads what the interruption edge recorded. A camera can hold several streams open at once, each under its own pool `key`,
+ * and it is one camera however many it holds: its episode opens at its first interrupted stream, which records whether the episode is quiet (the
+ * reboot-tail-or-induced case) rather than a genuine drop, and ends as its last open stream leaves. The end reports the longest downtime among the streams that
+ * recovered, and a camera none of whose streams recovered ends with no downtime, its streams having been let go rather than recovered. The owner records at
+ * interruption and consumes at each stream terminal, so the ledger holds only episodes in flight; `forgetCamera` reclaims what a camera removed mid-episode left
+ * behind. A recovery of a stream the ledger does not hold, one whose episode its camera's removal reclaimed among them, ends an episode of its own, told as a genuine
+ * drop, where its camera holds nothing else open. The Maps are owned here, never exposed - mirroring createConnectRetryPolicy's encapsulated state.
+ *
+ * A stream also holds a narration for its recovery. A stream that changes how it reaches the controller while it is recovering has nothing to report until it is
+ * back, and nothing at all when it ends instead, which is why `holdNarration` keeps the line on the open stream and the camera's end hands back the lines its
+ * recovered streams held, to be said once the camera's recovery is. A key with no open episode holds nothing and answers false, and its caller says the line at once.
  */
 export function createLivestreamEpisodeLatch(): {
-  consume: (key: string) => { narration: Nullable<() => void>; quiet: boolean };
+  consume: (key: string, close: { cameraId: string; downtimeMs?: number }) => Nullable<LivestreamCameraEnd>;
   forgetCamera: (cameraId: string) => void;
   holdNarration: (key: string, narration: () => void) => boolean;
-  record: (key: string, cameraId: string, quiet: boolean) => void;
+  record: (key: string, cameraId: string, quiet: boolean) => boolean;
 } {
 
-  const episodes = new Map<string, { cameraId: string; narration: Nullable<() => void>; quiet: boolean }>();
+  const cameras = new Map<string, LatchedCamera>();
+  const streams = new Map<string, { camera: LatchedCamera; narration: Nullable<() => void> }>();
 
   return {
 
-    consume: (key: string): { narration: Nullable<() => void>; quiet: boolean } => {
+    consume: (key: string, close: { cameraId: string; downtimeMs?: number }): Nullable<LivestreamCameraEnd> => {
 
-      const episode = episodes.get(key);
+      const { cameraId, downtimeMs } = close;
+      const stream = streams.get(key);
 
-      episodes.delete(key);
+      if(!stream) {
 
-      return { narration: episode?.narration ?? null, quiet: episode?.quiet ?? false };
+        return ((downtimeMs !== undefined) && !cameras.has(cameraId)) ? { cameraId, downtimeMs, narrations: [], quiet: false } : null;
+      }
+
+      const { camera } = stream;
+
+      streams.delete(key);
+      camera.keys.delete(key);
+
+      if(downtimeMs !== undefined) {
+
+        camera.downtimeMs = Math.max(camera.downtimeMs ?? 0, downtimeMs);
+
+        if(stream.narration) {
+
+          camera.narrations.push(stream.narration);
+        }
+      }
+
+      if(camera.keys.size > 0) {
+
+        return null;
+      }
+
+      cameras.delete(camera.cameraId);
+
+      return { cameraId: camera.cameraId, downtimeMs: camera.downtimeMs, narrations: camera.narrations, quiet: camera.quiet };
     },
     forgetCamera: (cameraId: string): void => {
 
-      for(const [ key, episode ] of episodes) {
+      for(const key of cameras.get(cameraId)?.keys ?? []) {
 
-        if(episode.cameraId === cameraId) {
-
-          episodes.delete(key);
-        }
+        streams.delete(key);
       }
+
+      cameras.delete(cameraId);
     },
     holdNarration: (key: string, narration: () => void): boolean => {
 
-      const episode = episodes.get(key);
+      const stream = streams.get(key);
 
-      if(!episode) {
+      if(!stream) {
 
         return false;
       }
 
-      episode.narration = narration;
+      stream.narration = narration;
 
       return true;
     },
-    record: (key: string, cameraId: string, quiet: boolean): void => {
+    record: (key: string, cameraId: string, quiet: boolean): boolean => {
 
-      episodes.set(key, { cameraId, narration: null, quiet });
+      const open = cameras.get(cameraId);
+      const camera = open ?? { cameraId, downtimeMs: null, keys: new Set<string>(), narrations: [], quiet };
+
+      cameras.set(cameraId, camera);
+      camera.keys.add(key);
+      streams.set(key, { camera, narration: null });
+
+      return !open;
+    }
+  };
+}
+
+/**
+ * The timer a livestream group runs: its window, through which cameras interrupted beside its first are gathered, and the wait for its stragglers after its first
+ * camera recovers.
+ */
+export type LivestreamGroupTimer = "straggler" | "window";
+
+/**
+ * What the livestream group policy decides at an event, in the order its owner acts on it: a camera's own line at its level, the recovery carrying the lines its
+ * streams held for it, the controller's line for a group, and the arming, after the delay it names, or clearing of a group's timer.
+ */
+export type LivestreamNarrationEffect =
+  { readonly cameraId: string; readonly kind: "interrupted"; readonly level: "debug" | "warn" } |
+  { readonly cameraId: string; readonly downtimeMs: number; readonly kind: "recovered"; readonly level: "debug" | "info";
+    readonly narrations: readonly (() => void)[]; } |
+  { readonly count: number; readonly kind: "groupInterrupted" | "groupRecovered" } |
+  { readonly delayMs: number; readonly group: number; readonly kind: "arm"; readonly timer: LivestreamGroupTimer } |
+  { readonly group: number; readonly kind: "clear"; readonly timer: LivestreamGroupTimer };
+
+// One camera's episode as the group policy holds it: the group it belongs to, null for a camera told on its own, where it stands, and what its recovery carries.
+interface GroupMember {
+
+  readonly cameraId: string;
+  downtimeMs: number;
+  group: Nullable<LivestreamGroup>;
+  narrations: (() => void)[];
+  readonly quiet: boolean;
+  state: "down" | "ended" | "recovered";
+}
+
+// A group of cameras interrupted together: its members, each counted once, whether its window is still gathering, and whether its straggler wait runs.
+interface LivestreamGroup {
+
+  readonly id: number;
+  readonly members: Set<GroupMember>;
+  stragglerArmed: boolean;
+  windowOpen: boolean;
+}
+
+/**
+ * Create the livestream group policy: how each camera's livestream episode is told, given that only the controller sees every camera. An expected episode is told by its
+ * camera at debug, its interruption and its recovery alike. An unexpected interruption joins a group, whose window opens at its first member and closes
+ * PROTECT_LIVESTREAM_GROUP_WINDOW_MS later, and nothing of a member is told before the window closes, since only then is it known whether the camera was alone. At the
+ * close, a group of two or more is told by the controller at warn, with each member's interruption and any recovery inside the window at debug, while a lone member tells
+ * its own interruption at warn, and its recovery at info where it recovered inside the window. A grouped camera's later recovery is told at debug, and the controller
+ * tells the group's recovery once, counting the members that recovered, when every member has recovered or ended, or PROTECT_LIVESTREAM_GROUP_STRAGGLER_MS after its
+ * first member recovered, whichever comes first, and not at all when none recovered. A member still down at that wait's end is told by its camera at warn and leaves the
+ * group, and its recovery is then its own, told at info as every ungrouped unexpected recovery is.
+ *
+ * A camera is counted once in a group: interrupted again inside the window that gathered it, it waits in that group again. A controller reboot closes an open window
+ * at once and keeps every group, so a group's recovery and its straggler wait still run across the reboot. A camera's removal takes it out of every group, and a group
+ * it empties goes with its timers. Pure: the policy holds the episodes and the groups and answers effects, which its owner acts on, arming each timer it names and
+ * handing the timer's end back to it.
+ */
+export function createLivestreamGroupPolicy(): {
+  ended: (end: LivestreamCameraEnd) => LivestreamNarrationEffect[];
+  forgetCamera: (cameraId: string) => LivestreamNarrationEffect[];
+  interrupted: (cameraId: string, quiet: boolean) => LivestreamNarrationEffect[];
+  rebooted: () => LivestreamNarrationEffect[];
+  stragglerElapsed: (group: number) => LivestreamNarrationEffect[];
+  windowElapsed: (group: number) => LivestreamNarrationEffect[];
+} {
+
+  // Every group still to be told, by its identifier, each camera's open episode, and the group whose window is gathering, of which there is at most one.
+  const groups = new Map<number, LivestreamGroup>();
+  const open = new Map<string, GroupMember>();
+  let gathering: Nullable<LivestreamGroup> = null;
+  let nextGroup = 0;
+
+  // A member's recovery at a level, carrying the lines its streams held, which go with it once.
+  const recovery = (member: GroupMember, level: "debug" | "info"): LivestreamNarrationEffect => {
+
+    const { narrations } = member;
+
+    member.narrations = [];
+
+    return { cameraId: member.cameraId, downtimeMs: member.downtimeMs, kind: "recovered", level, narrations };
+  };
+
+  // A group's end: its straggler wait cleared where it runs, and its recovery told where any member recovered.
+  const finish = (group: LivestreamGroup): LivestreamNarrationEffect[] => {
+
+    const recovered = [...group.members].filter((member) => member.state === "recovered").length;
+    const effects: LivestreamNarrationEffect[] = group.stragglerArmed ? [{ group: group.id, kind: "clear", timer: "straggler" }] : [];
+
+    groups.delete(group.id);
+
+    if(recovered > 0) {
+
+      effects.push({ count: recovered, kind: "groupRecovered" });
+    }
+
+    return effects;
+  };
+
+  // A group whose window has closed ends once no member is still down.
+  const settle = (group: LivestreamGroup): LivestreamNarrationEffect[] => [...group.members].some((member) => member.state === "down") ? [] : finish(group);
+
+  // A group its last member's removal emptied, gone with its timers and with nothing to tell.
+  const dissolve = (group: LivestreamGroup): LivestreamNarrationEffect[] => {
+
+    const effects: LivestreamNarrationEffect[] = [];
+
+    groups.delete(group.id);
+
+    if(gathering === group) {
+
+      gathering = null;
+    }
+
+    if(group.windowOpen) {
+
+      effects.push({ group: group.id, kind: "clear", timer: "window" });
+    }
+
+    if(group.stragglerArmed) {
+
+      effects.push({ group: group.id, kind: "clear", timer: "straggler" });
+    }
+
+    return effects;
+  };
+
+  // Close a group's window and tell what it gathered.
+  const close = (group: LivestreamGroup): LivestreamNarrationEffect[] => {
+
+    const members = [...group.members];
+
+    group.windowOpen = false;
+
+    if(gathering === group) {
+
+      gathering = null;
+    }
+
+    if(members.length > 1) {
+
+      return [ { count: members.length, kind: "groupInterrupted" },
+        ...members.map((member): LivestreamNarrationEffect => ({ cameraId: member.cameraId, kind: "interrupted", level: "debug" })),
+        ...members.filter((member) => member.state === "recovered").map((member) => recovery(member, "debug")), ...settle(group) ];
+    }
+
+    // A lone member is its own camera's event, and its group goes, with the straggler wait its recovery armed.
+    const effects: LivestreamNarrationEffect[] = group.stragglerArmed ? [{ group: group.id, kind: "clear", timer: "straggler" }] : [];
+
+    groups.delete(group.id);
+
+    for(const member of members) {
+
+      member.group = null;
+      effects.push({ cameraId: member.cameraId, kind: "interrupted", level: "warn" });
+
+      if(member.state === "recovered") {
+
+        effects.push(recovery(member, "info"));
+      }
+    }
+
+    return effects;
+  };
+
+  return {
+
+    ended: (end: LivestreamCameraEnd): LivestreamNarrationEffect[] => {
+
+      const member = open.get(end.cameraId);
+
+      // An episode the policy never opened is told on its own by its camera.
+      if(!member) {
+
+        return (end.downtimeMs === null) ? [] : [{ cameraId: end.cameraId, downtimeMs: end.downtimeMs, kind: "recovered", level: end.quiet ? "debug" : "info",
+          narrations: end.narrations }];
+      }
+
+      open.delete(end.cameraId);
+      member.state = (end.downtimeMs === null) ? "ended" : "recovered";
+
+      if(end.downtimeMs !== null) {
+
+        member.downtimeMs = end.downtimeMs;
+        member.narrations.push(...end.narrations);
+      }
+
+      const { group } = member;
+
+      if(!group) {
+
+        return (member.state === "recovered") ? [recovery(member, member.quiet ? "debug" : "info")] : [];
+      }
+
+      const effects: LivestreamNarrationEffect[] = [];
+
+      if((member.state === "recovered") && !group.stragglerArmed) {
+
+        group.stragglerArmed = true;
+        effects.push({ delayMs: PROTECT_LIVESTREAM_GROUP_STRAGGLER_MS, group: group.id, kind: "arm", timer: "straggler" });
+      }
+
+      if(group.windowOpen) {
+
+        return effects;
+      }
+
+      if(member.state === "recovered") {
+
+        effects.push(recovery(member, "debug"));
+      }
+
+      return [ ...effects, ...settle(group) ];
+    },
+    forgetCamera: (cameraId: string): LivestreamNarrationEffect[] => {
+
+      const effects: LivestreamNarrationEffect[] = [];
+
+      open.delete(cameraId);
+
+      for(const group of [...groups.values()]) {
+
+        const leaving = [...group.members].filter((member) => member.cameraId === cameraId);
+
+        if(!leaving.length) {
+
+          continue;
+        }
+
+        for(const member of leaving) {
+
+          group.members.delete(member);
+        }
+
+        if(!group.members.size) {
+
+          effects.push(...dissolve(group));
+
+          continue;
+        }
+
+        // A group still gathering waits for its window, and one past it may be complete without the camera that left.
+        if(!group.windowOpen) {
+
+          effects.push(...settle(group));
+        }
+      }
+
+      return effects;
+    },
+    interrupted: (cameraId: string, quiet: boolean): LivestreamNarrationEffect[] => {
+
+      if(quiet) {
+
+        open.set(cameraId, { cameraId, downtimeMs: 0, group: null, narrations: [], quiet, state: "down" });
+
+        return [{ cameraId, kind: "interrupted", level: "debug" }];
+      }
+
+      // A camera already gathered in the open window is counted there once, and waits again.
+      const gathered = gathering ? [...gathering.members].find((member) => member.cameraId === cameraId) : undefined;
+
+      if(gathered) {
+
+        gathered.state = "down";
+        open.set(cameraId, gathered);
+
+        return [];
+      }
+
+      const effects: LivestreamNarrationEffect[] = [];
+
+      if(!gathering) {
+
+        gathering = { id: nextGroup++, members: new Set(), stragglerArmed: false, windowOpen: true };
+        groups.set(gathering.id, gathering);
+        effects.push({ delayMs: PROTECT_LIVESTREAM_GROUP_WINDOW_MS, group: gathering.id, kind: "arm", timer: "window" });
+      }
+
+      const member: GroupMember = { cameraId, downtimeMs: 0, group: gathering, narrations: [], quiet, state: "down" };
+
+      gathering.members.add(member);
+      open.set(cameraId, member);
+
+      return effects;
+    },
+    rebooted: (): LivestreamNarrationEffect[] => gathering ? [ { group: gathering.id, kind: "clear", timer: "window" }, ...close(gathering) ] : [],
+    stragglerElapsed: (group: number): LivestreamNarrationEffect[] => {
+
+      const waiting = groups.get(group);
+
+      if(!waiting || waiting.windowOpen) {
+
+        return [];
+      }
+
+      waiting.stragglerArmed = false;
+
+      const effects = finish(waiting);
+
+      for(const member of waiting.members) {
+
+        if(member.state === "down") {
+
+          member.group = null;
+          effects.push({ cameraId: member.cameraId, kind: "interrupted", level: "warn" });
+        }
+      }
+
+      return effects;
+    },
+    windowElapsed: (group: number): LivestreamNarrationEffect[] => {
+
+      const gathered = groups.get(group);
+
+      return gathered?.windowOpen ? close(gathered) : [];
     }
   };
 }

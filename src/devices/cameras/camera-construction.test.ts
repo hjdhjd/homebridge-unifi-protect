@@ -282,6 +282,19 @@ describe("camera HKSV self-heal observer", () => {
 
     assert.equal(timeshift.reconcileCalls, 2, "the online edge reconciled again, so the observer fired exactly once per lifecycle edge");
 
+    // A change of the controller's connection reaches the supervisor whatever the camera's reachability, since a camera still offline when its controller returns runs
+    // no reconcile pass that would tell its recording pause as its own.
+    store.pushCameraPatch(cameraConfig.id, { state: "DISCONNECTED" });
+
+    await settle();
+
+    const reconciles = timeshift.reconcileCalls;
+
+    camera.noteConnectionChanged();
+
+    assert.equal(timeshift.connectionNotes, 1, "the connection note reached the supervisor for an offline camera");
+    assert.equal(timeshift.reconcileCalls, reconciles, "while the unreachable camera's reconcile stayed unkicked");
+
     camera.cleanup();
 
     await settle();
@@ -379,9 +392,10 @@ describe("the RTSP debug livestream", () => {
 
   // The hand-off the compiler cannot see: the camera reaches its platform through the NVR double's cast, so a platform double that lacked the livestream-process
   // factory would still compile and the adapter would meet an undefined factory only at runtime. A camera with the debug option on, a standing streaming delegate,
-  // and an RTSP-enabled channel builds the adapter's process through the platform's factory, and the factory's record shows the camera's own FFmpeg options arrived
-  // with it.
-  test("a camera with the RTSP debug option builds its livestream's process through the platform's factory with the camera's own FFmpeg options", async () => {
+  // and an RTSP-enabled channel builds the adapter's process for a buffer-backed request through the platform's factory, and the factory's record shows the camera's
+  // own FFmpeg options arrived with it.
+  test("a camera with the RTSP debug option builds a buffer-backed livestream's process through the platform's factory with the camera's own FFmpeg " +
+    "options", async () => {
 
     const cameraConfig = makeCameraConfig({ channels: G2_PRO_CHANNELS });
     const store = new TestStateStore(makeProtectState({ cameras: [cameraConfig] }));
@@ -399,7 +413,7 @@ describe("the RTSP debug livestream", () => {
     assert.ok(camera.stream, "the camera stood up its streaming delegate");
     assert.ok(channel, "the G2 Pro fixture carries an RTSP-enabled channel for the debug path to dial");
 
-    const subscription = camera.livestream(buildChannelProfile(channel, { rtspPort: FIXTURE_RTSPS_PORT, urlHost: FIXTURE_HOST }));
+    const subscription = camera.livestream(buildChannelProfile(channel, { rtspPort: FIXTURE_RTSPS_PORT, urlHost: FIXTURE_HOST }), { bufferBacked: true });
 
     assert.equal(livestreamProcessFactory.createCalls.length, 1, "the camera built the adapter's process through the platform's factory, exactly once");
     assert.equal(livestreamProcessFactory.createCalls[0]?.options, camera.stream.ffmpegOptions, "the factory received the camera's own FFmpeg options");

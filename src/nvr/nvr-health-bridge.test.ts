@@ -15,7 +15,7 @@
  * Each arm builds its own bridge on its own AbortController and aborts it in a finally. That is not only hygiene: the channels are process-global, so the abort is
  * what detaches an arm's subscriptions before the next arm publishes.
  *
- * Honest coverage notes: the bridge deliberately does NOT subscribe the recovery-exhausted channel - a given-up episode is the root's ledger and narration territory -
+ * Honest coverage notes: the bridge deliberately does NOT subscribe the recovery-exhausted channel - a given-up episode is the livestream narration's territory -
  * and the exhausted-channel arm is the empirical form of that claim. Each state-transition line is written by the bridge, so this is the one suite that pins
  * their exact text.
  */
@@ -147,7 +147,7 @@ class TestThrottleSource implements ThrottleRailSource {
 
 describe("the health bridge: narration", () => {
 
-  test("the way up narrates each entry exactly once, at the reducer's own thresholds", () => {
+  test("the way up narrates leaving healthy exactly once, at the reducer's own threshold, and deepening into stressed says nothing more", () => {
 
     const { bridge, controller, log, recorder } = buildBridge();
 
@@ -155,21 +155,19 @@ describe("the health bridge: narration", () => {
 
       bridge.notePhase("running");
 
-      // Five weighted failures is where the reducer first calls the controller degraded. The line is the operator's alert that reconnects are being softened.
+      // Five weighted failures is where the reducer first calls the controller degraded. The line is the operator's alert that requests are being reduced.
       publishRequests(5, { ok: false });
 
-      assert.deepEqual(labeledLines(log.entries), ["warn: The Protect controller is responding slowly or with intermittent errors. Reducing reconnect attempts until " +
-        "conditions improve."], "crossing into degraded narrates the slow-response line exactly once, at warn because it is an alert");
+      const slow = "warn: The Protect controller is responding slowly. Reducing requests until it recovers.";
+
+      assert.deepEqual(labeledLines(log.entries), [slow], "crossing into degraded narrates the slow-response line exactly once, at warn because it is an alert");
       assert.equal(bridge.state, "degraded", "five failures within the window read as degraded");
 
-      // Seven more carries the count to twelve, the sustained-load threshold.
+      // Seven more carries the count to twelve, the sustained-load threshold, a deeper state of the same slowness.
       publishRequests(7, { ok: false });
 
-      assert.equal(recorder.logLines.length, 2, "crossing into stressed adds exactly one more line");
-      assert.equal(labeledLines(log.entries)[1], "warn: The Protect controller is under sustained load. Pausing background operations until conditions improve. " +
-        "Active recordings and live streams continue.", "the stressed entry is an alert at warn and names what keeps running, so an operator knows recordings are not " +
-        "being dropped");
       assert.equal(bridge.state, "stressed", "twelve failures within the window read as stressed");
+      assert.equal(recorder.logLines.length, 1, "degraded deepening into stressed adds no line");
     } finally {
 
       controller.abort();
@@ -186,20 +184,20 @@ describe("the health bridge: narration", () => {
       publishRequests(12, { ok: false });
 
       assert.equal(bridge.state, "stressed", "the arm opens from stressed");
-      assert.equal(recorder.logLines.length, 2, "two entry lines so far");
+      assert.equal(recorder.logLines.length, 1, "one entry line so far");
 
       // Each success cancels one failure's weight. Five brings the weight to seven, under the stressed release bound, which steps the state down to degraded. That
       // step means recovery is in progress, so narrating it would read as a fresh alert.
       publishRequests(5, { ok: true });
 
       assert.equal(bridge.state, "degraded", "falling out of stressed lands in degraded");
-      assert.equal(recorder.logLines.length, 2, "the stressed-to-degraded hysteresis step is silent");
+      assert.equal(recorder.logLines.length, 1, "the stressed-to-degraded hysteresis step is silent");
 
       // Five more brings the weight to two, under the degraded release bound, and the closing line says at info that the trouble the alerts named has passed.
       publishRequests(5, { ok: true });
 
       assert.equal(bridge.state, "healthy", "the weight fell under the degraded release bound");
-      assert.deepEqual(labeledLines(log.entries.slice(2)), ["info: The Protect controller is responsive again."],
+      assert.deepEqual(labeledLines(log.entries.slice(1)), ["info: The Protect controller is responsive again."],
         "the return to healthy narrates the recovery exactly once, at info because it asks nothing of anyone");
     } finally {
 
@@ -210,7 +208,7 @@ describe("the health bridge: narration", () => {
 
 describe("the health bridge: the removal-stability re-evaluation", () => {
 
-  test("the root's re-evaluation runs on every transition, the silent step included", () => {
+  test("the root's re-evaluation runs on every transition, the silent steps included", () => {
 
     const { bridge, controller, recorder } = buildBridge();
 
@@ -223,11 +221,11 @@ describe("the health bridge: the removal-stability re-evaluation", () => {
       publishRequests(10, { ok: true });
 
       assert.equal(bridge.state, "healthy", "the journey ends where it started");
-      assert.equal(recorder.logLines.length, 3, "three of the four transitions are narrated");
+      assert.equal(recorder.logLines.length, 2, "leaving healthy and returning to it are the transitions narrated");
 
-      // The action count exceeds the narration count by exactly the silent step. That difference is the whole point: the removal clock depends on health, so a step
-      // toward recovery has to re-open the question even though the user is told nothing.
-      assert.equal(recorder.refreshes, 4, "every transition ran the re-evaluation, including the one that narrated nothing");
+      // The action count exceeds the narration count by exactly the silent steps between degraded and stressed. That difference is the whole point: the removal
+      // clock depends on health, so a step toward recovery has to re-open the question even though the user is told nothing.
+      assert.equal(recorder.refreshes, 4, "every transition ran the re-evaluation, including the ones that narrated nothing");
     } finally {
 
       controller.abort();
@@ -290,8 +288,7 @@ describe("the health bridge: scoping", () => {
       publishRecoveryStarted();
 
       assert.equal(bridge.state, "degraded", "an owned camera's disruptions weigh toward stress");
-      assert.deepEqual(recorder.logLines, ["The Protect controller is responding slowly or with intermittent errors. Reducing reconnect attempts until conditions " +
-        "improve."], "and narrate the degraded entry once");
+      assert.deepEqual(recorder.logLines, ["The Protect controller is responding slowly. Reducing requests until it recovers."], "and narrate the degraded entry once");
     } finally {
 
       controller.abort();
@@ -390,8 +387,8 @@ describe("the health bridge: the throttle rails", () => {
       source.fire("throttleEntered");
 
       assert.equal(bridge.state, "stressed", "an entered throttle forces stressed with no symptom count behind it");
-      assert.deepEqual(recorder.logLines, ["The Protect controller is under sustained load. Pausing background operations until conditions improve. Active " +
-        "recordings and live streams continue."], "and narrates the sustained-load line");
+      assert.deepEqual(recorder.logLines, ["The Protect controller is responding slowly. Reducing requests until it recovers."],
+        "and narrates leaving healthy, the one slow line whichever depth it lands at");
 
       // Releasing the latch alone steps down one level; the reducer waits for organic evidence before calling the controller healthy again.
       source.fire("throttleExited");

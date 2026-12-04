@@ -499,6 +499,84 @@ describe("the plate translation", () => {
   });
 });
 
+/* The keep-running list, the on-demand toggle and the recording quality a camera streaming natively once read are retired with nothing carried over: every entry
+ * addressing one leaves, at boot and in the durable migration, and is named for the startup line, while every other entry stays exactly as written and where it
+ * stood. The boot view names the dropped entries after the plate entries and ahead of the families' own.
+ */
+describe("the dropped native streaming options", () => {
+
+  // Every spelling the engine reads as addressing a dropped option, in the canonical grammar or the retired dot form and at any scope, Enable or Disable.
+  test("each entry addressing the keep-running list, the on-demand toggle or the recording quality leaves the boot view, the entries around it keep their places, " +
+    "and it is named", () => {
+
+    const shapes = [ "Enable.Video.Stream.AlwaysOn", "Enable.Video.Stream.AlwaysOn=Low", "enable.video.stream.alwayson=high,low", "Enable.Video.Stream.AlwaysOn=",
+      "Enable.Video.Stream.AlwaysOn." + CAMERA + "=Low", "Enable.Video.Stream.AlwaysOn." + CAMERA, "Enable.Video.Stream.AlwaysOn." + CAMERA + "=",
+      "Enable.Video.Stream.AlwaysOn.High", "Enable.Video.Stream.AlwaysOn." + CAMERA + ".High,Low", "Disable.Video.Stream.AlwaysOn",
+      "Disable.Video.Stream.AlwaysOn." + CAMERA, "Enable.Video.HKSV.OnDemand", "enable.video.hksv.ondemand", "Enable.Video.HKSV.OnDemand." + CAMERA,
+      "Enable.Video.HKSV.OnDemand.High", "Disable.Video.HKSV.OnDemand", "DISABLE.video.hksv.ondemand." + CAMERA.toLowerCase(), "Enable.Video.HKSV.Recording.Quality",
+      "Enable.Video.HKSV.Recording.Quality=Low", "enable.video.hksv.recording.quality=medium", "Enable.Video.HKSV.Recording.Quality=",
+      "Enable.Video.HKSV.Recording.Quality." + CAMERA + "=Medium", "Enable.Video.HKSV.Recording.Quality." + CAMERA, "Enable.Video.HKSV.Recording.Quality." + CAMERA + "=",
+      "Enable.Video.HKSV.Recording.Quality.High", "Enable.Video.HKSV.Recording.Quality." + CAMERA + ".Low", "Disable.Video.HKSV.Recording.Quality",
+      "Disable.Video.HKSV.Recording.Quality." + CAMERA, "DISABLE.video.hksv.recording.quality." + CAMERA.toLowerCase() ];
+
+    for(const shape of shapes) {
+
+      const translation = translateRetiredOptions([ "Enable.Video.Rtsp.Only=High", shape, "Disable.Device" ]);
+
+      assert.deepEqual(translation.configuredOptions, [ "Enable.Video.Rtsp.Only=High", "Disable.Device" ], shape + ": the entry leaves and its neighbors stand in order");
+      assert.deepEqual(translation.translated, [shape], shape + ": the dropped entry is named for the startup line");
+      assert.deepEqual(overlaid(translation), [], shape + ": and nothing is overlaid in its place");
+    }
+  });
+
+  // An entry for another option whose name shares a stretch of a retired name is no entry for it, the surviving timeshift list's and recording switch's own among
+  // them, and a retired family's entry beside them still reaches its family, which composes its pin.
+  test("an entry for another option that looks like a retired name stays exactly as written", () => {
+
+    const translation = translateRetiredOptions([ "Enable.Video.Stream.AlwaysOnX", "Enable.Video.Stream.Timeshift=Low", "Enable.Video.Timeshift.Only.High",
+      "Enable.Video.HKSV.Recording.Switch", "Disable.Video.HKSV.Recording.Switch." + CAMERA, "Enable.Video.HKSV.Recording.QualityX=Low" ]);
+
+    assert.deepEqual(translation.configuredOptions, [ "Enable.Video.Stream.AlwaysOnX", "Enable.Video.Stream.Timeshift=Low", "Enable.Video.HKSV.Recording.Switch",
+      "Disable.Video.HKSV.Recording.Switch." + CAMERA, "Enable.Video.HKSV.Recording.QualityX=Low", "Enable.Video.Timeshift.Only=High" ],
+    "the look-alikes stand in place, and the retired timeshift pin composes through its family");
+    assert.deepEqual(translation.translated, ["Enable.Video.Timeshift.Only.High"], "only the family's entry is named, by its family");
+  });
+
+  // The startup narration names the plate entries first, then the dropped entries in the order they were written, and then each family's.
+  test("the dropped entries are named after the plate entries and ahead of the families' own", () => {
+
+    const translation = translateRetiredOptions([ "Enable.Video.Timeshift.Only.Low", "Enable.Video.HKSV.OnDemand", "Disable.Device",
+      "Enable.Motion.SmartDetect.ObjectSensors.LicensePlate.ABC123-XYZ789", "Enable.Video.Stream.AlwaysOn=Low" ]);
+
+    assert.deepEqual(translation.configuredOptions, [ "Disable.Device", "Enable.Motion.SmartDetect.ObjectSensors.LicensePlate=ABC123,XYZ789",
+      "Enable.Video.Timeshift.Only=Low" ], "the dropped entries leave, the plate list re-composes in place and the family's composition follows");
+    assert.deepEqual(translation.translated, [ "Enable.Motion.SmartDetect.ObjectSensors.LicensePlate.ABC123-XYZ789", "Enable.Video.HKSV.OnDemand",
+      "Enable.Video.Stream.AlwaysOn=Low", "Enable.Video.Timeshift.Only.Low" ], "the plate entry, then the dropped entries, then the family's");
+  });
+
+  // The drop needs no topology, which lets the settings page's first pass remove a scoped entry, and the patch it commits carries everything else unchanged.
+  test("the durable migration drops the entries on the topology-free pass, and the settings page's patch commits the result", () => {
+
+    const migration = migrateRetiredOptions({ configuredOptions: [ "Enable.Video.Stream.AlwaysOn." + CAMERA + "=Low", "Enable.Video.Rtsp.Only=High",
+      "Disable.Video.HKSV.OnDemand." + CAMERA, "Enable.Video.HKSV.Recording.Quality." + CAMERA + "=Medium", "Enable.Video.HKSV.Recording.Switch." + CAMERA ] });
+
+    assert.deepEqual(migration.configuredOptions, [ "Enable.Video.Rtsp.Only=High", "Enable.Video.HKSV.Recording.Switch." + CAMERA ],
+      "the scoped entries leave, and the canonical pin and the recording switch stand");
+    assert.equal(migration.remaining, false, "nothing is left for a later pass");
+
+    const composed = composeMigrationPatch({ migratePatch: null, platformOptions: [ "Enable.Video.HKSV.OnDemand", "Enable.Video.Stream.Timeshift=Low",
+      "Enable.Video.HKSV.Recording.Quality=Low" ] });
+
+    assert.deepEqual(composed.patch, { options: ["Enable.Video.Stream.Timeshift=Low"] }, "the drop alone is worth a write, and the timeshift list stands");
+    assert.equal(composed.remaining, false, "and nothing is left to place");
+
+    const merged = composeMigrationPatch({ migratePatch: { controllers: [{ address: "10.0.0.1" }] },
+      platformOptions: [ "Enable.Video.Stream.AlwaysOn", "Disable.Device" ] });
+
+    assert.deepEqual(merged.patch, { controllers: [{ address: "10.0.0.1" }], options: ["Disable.Device"] }, "a property patch carries the dropped options beside it");
+  });
+});
+
 describe("the overlay", () => {
 
   // The overlay answers only for a family the configuration still carries in the retired grammar, so a configuration naming nothing retired answers undefined and the

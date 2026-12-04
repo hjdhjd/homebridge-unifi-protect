@@ -207,11 +207,12 @@ Promise<TransmittingArrange> {
   return { clock, delegate, host, logEntries, nvr };
 }
 
-// Find the early-end telemetry log a closeRecordingStream emitted. record.ts logs error("HKSV recording event ended early: %s%s", reasonDescription, telemetry), so the
-// log's first parameter is the format string and the telemetry payload is the THIRD parameter (the %s%s template's second substitution) - never a pre-formatted string.
+// Find the early-end telemetry log a closeRecordingStream emitted. record.ts logs ("HKSV: event footage ended early. %s%s", reason, telemetry) at the reason's level, so
+// the log's first parameter is the format string and the telemetry payload is the THIRD parameter (the %s%s template's second substitution) - never a pre-formatted
+// string.
 function findEndedEarlyTelemetry(logEntries: readonly TestLogEntry[], fromIndex = 0): string {
 
-  const entry = logEntries.slice(fromIndex).find((e) => (e.level === "error") && e.message.includes("ended early"));
+  const entry = logEntries.slice(fromIndex).find((e) => (e.level !== "debug") && e.message.includes("ended early"));
 
   assert.ok(entry, "Expected an early-end telemetry log entry.");
 
@@ -727,9 +728,10 @@ describe("the recording's audio: copied when the stream is the selected format, 
   });
 });
 
-/* The early-end line says why HomeKit ended a recording. Each reason HomeKit defines for an early end carries its own sentence, and a reason outside them reads the
- * default's, so the line never prints an empty description. The line fires only for a reason HomeKit gave: a close with none is the acknowledgment path, which logs
- * no early-end line at all, so the default is reached on the line only by a reason HomeKit gives that we do not recognize.
+/* The early-end line says why HomeKit ended a recording, at the level the reason warrants. Each reason HomeKit defines for an early end carries its own sentence and
+ * level, a reason outside them reads the default's at error, and HomeKit no longer allowing the camera to record is told in a line of its own at info, so the line
+ * never prints an empty description. The line fires only for a reason HomeKit gave: a close with none is the acknowledgment path, which logs no early-end line at
+ * all, so the default is reached on the line only by a reason HomeKit gives that we do not recognize.
  */
 describe("the early-end line describes every reason HomeKit gives for ending a recording early", () => {
 
@@ -738,8 +740,12 @@ describe("the early-end line describes every reason HomeKit gives for ending a r
   // eslint-disable-next-line @typescript-eslint/no-unsafe-enum-assignment -- A wire value outside the enum is the case under test.
   const UNRECOGNIZED_REASON = 99 as HDSProtocolSpecificErrorReason;
 
-  // Drive one accepted recording event, close it with the given reason, and return the early-end line as the log renders it, or null when no early-end line fired.
-  async function endedEarlyLine(reason?: HDSProtocolSpecificErrorReason): Promise<Nullable<string>> {
+  // The markers an early-end line opens with, whichever reason wrote it.
+  const MARKERS = [ "HKSV: event footage ended early.", "HKSV: stopped sending event footage." ];
+
+  // Drive one accepted recording event, close it with the given reason, and return the early-end line as the log renders it with its level, or null when no
+  // early-end line fired.
+  async function endedEarlyLine(reason?: HDSProtocolSpecificErrorReason): Promise<Nullable<{ level: string; line: string }>> {
 
     const recordingProcessFactory = new TestRecordingProcessFactory(new TestRecordingProcess({ initSegment: Buffer.from("init"), segments: [Buffer.from("seg1")] }));
     const { clock, delegate, logEntries } = await buildTransmittingDelegate(recordingProcessFactory);
@@ -747,32 +753,40 @@ describe("the early-end line describes every reason HomeKit gives for ending a r
     await drainPaced(delegate.handleRecordingStreamRequest(1, new AbortController().signal), clock);
     delegate.closeRecordingStream(1, reason);
 
-    const entry = logEntries.find((e) => (e.level === "error") && e.message.includes("ended early"));
+    const entry = logEntries.find((e) => (e.level !== "debug") && MARKERS.some((marker) => formatLogEntry(e).startsWith(marker)));
 
-    return entry ? formatLogEntry(entry) : null;
+    return entry ? { level: entry.level, line: formatLogEntry(entry) } : null;
   }
 
-  const rows: { name: string; reason: HDSProtocolSpecificErrorReason; sentence: string }[] = [
+  const rows: { level: string; name: string; reason: HDSProtocolSpecificErrorReason; sentence: string }[] = [
 
-    { name: "not allowed", reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED,
-      sentence: "HomeKit stopped allowing the camera to record, as it does when the camera is turned off in the Home app." },
-    { name: "busy", reason: HDSProtocolSpecificErrorReason.BUSY, sentence: "HomeKit reported that it was busy." },
-    { name: "unsupported", reason: HDSProtocolSpecificErrorReason.UNSUPPORTED, sentence: "HomeKit reported that the recording request is unsupported." },
-    { name: "bad data", reason: HDSProtocolSpecificErrorReason.BAD_DATA, sentence: "HomeKit could not use the recording data it received." },
-    { name: "protocol error", reason: HDSProtocolSpecificErrorReason.PROTOCOL_ERROR, sentence: "HomeKit reported a protocol error in the recording stream." },
-    { name: "invalid configuration", reason: HDSProtocolSpecificErrorReason.INVALID_CONFIGURATION,
-      sentence: "HomeKit reported that the camera's recording configuration is invalid." },
-    { name: "unrecognized", reason: UNRECOGNIZED_REASON, sentence: "HomeKit did not report a reason we recognize." }
+    { level: "info", name: "not allowed", reason: HDSProtocolSpecificErrorReason.NOT_ALLOWED,
+      sentence: "HKSV: stopped sending event footage. HomeKit no longer allows this camera to record." },
+    { level: "warn", name: "busy", reason: HDSProtocolSpecificErrorReason.BUSY, sentence: "HKSV: event footage ended early. HomeKit reported that it was busy." },
+    { level: "info", name: "canceled", reason: HDSProtocolSpecificErrorReason.CANCELLED, sentence: "HKSV: event footage ended early. HomeKit canceled the request." },
+    { level: "info", name: "slow to respond", reason: HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE,
+      sentence: "HKSV: event footage ended early. The request was slow to respond." },
+    { level: "info", name: "timed out", reason: HDSProtocolSpecificErrorReason.TIMEOUT, sentence: "HKSV: event footage ended early. The request timed out." },
+    { level: "error", name: "unsupported", reason: HDSProtocolSpecificErrorReason.UNSUPPORTED,
+      sentence: "HKSV: event footage ended early. HomeKit reported that the recording request is unsupported." },
+    { level: "error", name: "bad data", reason: HDSProtocolSpecificErrorReason.BAD_DATA,
+      sentence: "HKSV: event footage ended early. HomeKit could not use the event footage it received." },
+    { level: "error", name: "protocol error", reason: HDSProtocolSpecificErrorReason.PROTOCOL_ERROR,
+      sentence: "HKSV: event footage ended early. HomeKit reported a protocol error in the recording stream." },
+    { level: "error", name: "invalid configuration", reason: HDSProtocolSpecificErrorReason.INVALID_CONFIGURATION,
+      sentence: "HKSV: event footage ended early. HomeKit reported that the camera's recording configuration is invalid." },
+    { level: "error", name: "unrecognized", reason: UNRECOGNIZED_REASON, sentence: "HKSV: event footage ended early. HomeKit did not report a reason we recognize." }
   ];
 
-  for(const { name, reason, sentence } of rows) {
+  for(const { level, name, reason, sentence } of rows) {
 
-    test("the " + name + " reason is described by its own sentence, never as undefined", async () => {
+    test("the " + name + " reason is described by its own sentence at " + level + ", never as undefined", async () => {
 
-      const line = present(await endedEarlyLine(reason), "an early-end line for the " + name + " reason");
+      const ended = present(await endedEarlyLine(reason), "an early-end line for the " + name + " reason");
 
-      assert.ok(line.startsWith("HKSV recording event ended early: " + sentence), "the early-end line carries the reason's sentence: " + line);
-      assert.ok(!line.includes("undefined"), "the early-end line never reads undefined: " + line);
+      assert.equal(ended.level, level, "the early-end line is written at the reason's level");
+      assert.ok(ended.line.startsWith(sentence), "the early-end line carries the reason's sentence: " + ended.line);
+      assert.ok(!ended.line.includes("undefined"), "the early-end line never reads undefined: " + ended.line);
     });
   }
 

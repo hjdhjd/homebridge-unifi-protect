@@ -1,11 +1,11 @@
 /* Copyright(C) 2017-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
- * options-retired.ts: Protect's retired feature option families, declared as data over HBPU's translation, with the plate list rewrite and the settings page's
- * migration envelope beside them.
+ * options-retired.ts: Protect's retired feature option families, declared as data over HBPU's translation, with the plate list rewrite, the drop of the options that
+ * carry nothing over and the settings page's migration envelope beside them.
  */
-import type { Nullable, RetiredController, RetiredFamily, RetiredMigration, RetiredOptions, RetiredTranslation } from "homebridge-plugin-utils";
-import { SMART_DETECT_TYPES, STREAM_QUALITY_TIERS, featureOptionCategories, featureOptions } from "./options.ts";
-import { createRetiredOptions, formatValueList, isValidScopeId, sameEntries } from "homebridge-plugin-utils";
+import { ALL_CHOICES, buildCatalogIndex, createRetiredOptions, enumerateConfiguredEntries, formatValueList, isValidScopeId, sameEntries } from "homebridge-plugin-utils";
+import type { FeatureOptionEntry, Nullable, RetiredController, RetiredFamily, RetiredMigration, RetiredOptions, RetiredTranslation } from "homebridge-plugin-utils";
+import { SMART_DETECT_TYPES, STREAM_QUALITY_TIERS, featureOptionCategories, featureOptions, streamQualityChoices } from "./options.ts";
 import { USL_FOB_BUTTONS } from "./devices/fob-buttons.ts";
 
 /* The relay outputs the retired per-output options covered. The catalog enumerated exactly these two, so an output beyond them had no option of its own and resolved
@@ -147,12 +147,53 @@ function rewritePlates(configuredOptions: readonly string[]): { configuredOption
   return { configuredOptions: rewritten.length ? plated : configuredOptions, rewritten };
 }
 
+/* The options retired with nothing carried over, declared with the choices and defaults the catalog last gave them: the list of stream qualities a camera streaming
+ * natively kept running and its on-demand recording toggle, whose choices Video.Stream.Timeshift makes in one list, and the quality such a camera recorded HKSV
+ * events from, which follows Video.Stream.Available. Every entry addressing one of them is dropped, and nothing is composed in its place. The declaration matters to
+ * the drop because the engine reads an entry against it: an option's value declaration is what lets an entry carrying a value, in the canonical grammar or the
+ * retired dot form, read as addressing that option. No declaration names a group or the catalog's metadata, since a group must name a parent this catalog would have
+ * to register.
+ */
+const DROPPED_OPTIONS: Readonly<Record<string, readonly FeatureOptionEntry[]>> = {
+
+  "Video": [{ choices: streamQualityChoices, default: false, defaultValue: ALL_CHOICES, description: "The stream qualities a camera streaming natively kept running.",
+    multiple: true, name: "Stream.AlwaysOn" }],
+  "Video.HKSV": [ { default: false, description: "Whether a camera streaming natively recorded HKSV events on demand.", name: "OnDemand" },
+    { choices: streamQualityChoices, default: true, defaultValue: "High", description: "The stream quality a camera streaming natively recorded HKSV events from.",
+      name: "Recording.Quality" } ]
+};
+
+// The catalog the dropped options are read against, built once at module load, and the expanded name of each.
+const droppedCatalog = buildCatalogIndex(Object.keys(DROPPED_OPTIONS).map((name) => ({ description: "", name })), DROPPED_OPTIONS);
+const droppedOptionNames = Object.entries(DROPPED_OPTIONS).flatMap(([ category, entries ]) => entries.map((entry) => category + "." + entry.name));
+
+/* Drop every entry addressing a dropped option, answering the configuration and the dropped entries, or the input array itself when none did. Each entry is asked on
+ * its own whether it addresses a dropped option, which is exact because the engine reads an entry against the catalog and nothing else. Every other entry therefore
+ * stays exactly as written and where it stood. The retired names address no option the plugin's catalog declares, which means the drop changes nothing the engine
+ * resolves at boot. It runs there for the startup narration alone, which names the dropped entries as it names a family's.
+ */
+function dropOptionEntries(configuredOptions: readonly string[]): { configuredOptions: readonly string[]; dropped: readonly string[] } {
+
+  const kept: string[] = [];
+  const dropped: string[] = [];
+
+  for(const entry of configuredOptions) {
+
+    const addresses = droppedOptionNames.some((option) => !enumerateConfiguredEntries({ catalog: droppedCatalog, configuredOptions: [entry], option }).next().done);
+
+    (addresses ? dropped : kept).push(entry);
+  }
+
+  return { configuredOptions: dropped.length ? kept : configuredOptions, dropped };
+}
+
 /**
  * Read a configuration written for any version of this plugin and answer what the current engine should be built on, with the overlay a reader holding its own
  * device and controller consults before the engine.
  *
- * Retired plate lists re-compose in place first, and HBPU's translation then composes the families, so every surviving entry keeps its position with the
- * compositions after them, and the entries named for the startup narration list the plate entries ahead of the families' own.
+ * Retired plate lists re-compose in place first, the entries of a dropped option leave next, and HBPU's translation then composes the families. Every surviving
+ * entry keeps its position with the compositions after them, and the entries named for the startup narration list the plate entries, then the dropped ones, ahead
+ * of the families' own.
  *
  * @param configuredOptions - The configured feature options, exactly as they appear in the configuration.
  *
@@ -161,14 +202,15 @@ function rewritePlates(configuredOptions: readonly string[]): { configuredOption
 export function translateRetiredOptions(configuredOptions: readonly string[]): RetiredTranslation {
 
   const plates = rewritePlates(configuredOptions);
-  const translation = retired.translate(plates.configuredOptions);
+  const drop = dropOptionEntries(plates.configuredOptions);
+  const translation = retired.translate(drop.configuredOptions);
 
-  if(!plates.rewritten.length) {
+  if(!plates.rewritten.length && !drop.dropped.length) {
 
     return translation;
   }
 
-  return { ...translation, translated: [ ...plates.rewritten, ...translation.translated ] };
+  return { ...translation, translated: [ ...plates.rewritten, ...drop.dropped, ...translation.translated ] };
 }
 
 // The durable migration.
@@ -186,7 +228,8 @@ export interface MigrationPatch {
  * Rewrite a configuration's retired feature option entries into the current grammar, permanently, as far as the supplied topology makes exact.
  *
  * This is the same translation the platform performs in memory on every boot, with the one thing that pass cannot have: the topology. Retired plate lists
- * re-compose in place first, exact wherever they are found, and HBPU's rewrite then composes each family through the controllers that answered this pass.
+ * re-compose in place first, exact wherever they are found, the entries of a dropped option leave next, which takes no topology, and HBPU's rewrite then composes
+ * each family through the controllers that answered this pass.
  *
  * The controllers default to an empty list rather than staying omitted, because HBPU reads an omitted list as a plugin with no controller level and would compose a
  * device scope against the global level alone. Every Protect device sits beneath a controller, so a pass with no topology places no scope: a family naming one keeps
@@ -200,7 +243,7 @@ export interface MigrationPatch {
  */
 export function migrateRetiredOptions({ configuredOptions, controllers = [] }: Parameters<RetiredOptions["migrate"]>[0]): RetiredMigration {
 
-  return retired.migrate({ configuredOptions: rewritePlates(configuredOptions).configuredOptions, controllers });
+  return retired.migrate({ configuredOptions: dropOptionEntries(rewritePlates(configuredOptions).configuredOptions).configuredOptions, controllers });
 }
 
 /**

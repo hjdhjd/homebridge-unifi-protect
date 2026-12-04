@@ -113,16 +113,15 @@ export class DiagnosticsHealthBridge {
      */
     this.#health.suspend();
 
-    // Surface health transitions at the NVR level. Per-component logs (per-camera stalls, per-request errors) are demoted to debug under non-healthy state...the
-    // user already has the explanatory NVR-level signal and does not need an N-camera fan-out of correlated noise.
+    // Surface health transitions at the NVR level, as one episode told where it starts and where it ends. Per-component logs (per-camera stalls, per-request errors) are
+    // demoted to debug under non-healthy state...the user already has the explanatory NVR-level signal and does not need an N-camera fan-out of correlated noise.
     //
     // Direction-aware rules keep the narrative coherent for an operator scanning the log:
     //
+    //   - Leaving healthy is told once, at warn, whichever unhealthy state it lands in. Degraded and stressed are depths of the same slowness, so a step between
+    //     them is silent, deepening or easing: deepening adds nothing the user can act on, and easing on the way down would read as a fresh alert.
     //   - Recovery is logged at info, because it is good news and asks nothing of anyone. An operator scanning warnings for "is anything currently broken?" reads
     //     the alerts alone, and the line that closes them sits among the controller's other lifecycle lines.
-    //   - The hysteresis step from `stressed` back to `degraded` is silent. That transition means recovery is in progress, not that things are getting worse,
-    //     and logging "responding slowly..." on the way down would read as a fresh alert. The next transition (`degraded` -> `healthy`) is the one worth
-    //     surfacing.
     this.#health.on("stateChange", (next, previous) => {
 
       switch(next) {
@@ -134,21 +133,12 @@ export class DiagnosticsHealthBridge {
           break;
 
         case "degraded":
-
-          if(previous === "stressed") {
-
-            // Hysteresis step on the way down. The closing line fires when we hit healthy.
-            break;
-          }
-
-          this.#log.warn("The Protect controller is responding slowly or with intermittent errors. Reducing reconnect attempts until conditions improve.");
-
-          break;
-
         case "stressed":
 
-          this.#log.warn("The Protect controller is under sustained load. Pausing background operations until conditions improve. Active recordings and live " +
-            "streams continue.");
+          if(previous === "healthy") {
+
+            this.#log.warn("The Protect controller is responding slowly. Reducing requests until it recovers.");
+          }
 
           break;
 
@@ -226,7 +216,7 @@ export class DiagnosticsHealthBridge {
    * `recovery:recovered` (it resumed) are the livestream half: one stress symptom per disruption episode and one recovery symptom per recovery, so a recovered
    * episode nets zero while a failed one stays +1 - correct stress accounting with no double count. The recovery-lifecycle channels are chosen over the narrower
    * `stall:detected` deliberately: every detected stall begins an episode, so consuming both would double-count, and the episode edge also catches the socket-close
-   * disruptions the stall channel never sees. `recovery:exhausted` feeds no symptom - a given-up episode is the root's ledger and narration territory - and
+   * disruptions the stall channel never sees. `recovery:exhausted` feeds no symptom - a given-up episode is the livestream narration's territory - and
    * `session:closed` / `codec:changed` are neither health nor log signals.
    *
    * Safe to call more than once: a repeat call is a no-op, so no wire event can ever be weighed twice.

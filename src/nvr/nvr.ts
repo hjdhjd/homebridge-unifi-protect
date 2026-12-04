@@ -3,23 +3,24 @@
  * nvr.ts: NVR device class for UniFi Protect.
  */
 import type { API, HAP } from "homebridge";
-import { APIEvent, MQTT_AVAILABILITY_OFFLINE, MQTT_AVAILABILITY_ONLINE, debugGatedLog, formatErrorMessage, formatSeconds, loopFaultReporter, membershipDelta,
-  mqttConnectionSettings, mqttTopic, prefixedLog, repeatDemotedLog, retry, superviseLoop } from "homebridge-plugin-utils";
-import type { Camera, ConnectOptions, DeviceCollectionKey, LivestreamRecoveryRecoveredPayload, LivestreamRecoveryStartedPayload, LivestreamRouteFallbackPayload,
-  LivestreamSessionClosedPayload, ProtectDeviceConfig, ProtectLogging, ProtectNvrConfig, StateStore } from "unifi-protect";
+import { APIEvent, MQTT_AVAILABILITY_OFFLINE, MQTT_AVAILABILITY_ONLINE, debugGatedLog, formatErrorMessage, loopFaultReporter, membershipDelta, mqttConnectionSettings,
+  mqttTopic, prefixedLog, repeatDemotedLog, retry, superviseLoop } from "homebridge-plugin-utils";
+import type { Camera, ConnectOptions, DeviceCollectionKey, ProtectDeviceConfig, ProtectLogging, ProtectNvrConfig, StateStore } from "unifi-protect";
 import type { ConnectFailure, ConnectFailureType } from "./nvr-policy.ts";
-import { DEVICE_COLLECTION_KEYS, ProtectClient, maskAddressCredentials, channels as protectChannels } from "unifi-protect";
+import { DEVICE_COLLECTION_KEYS, ProtectClient, maskAddressCredentials } from "unifi-protect";
 import type { HomebridgePluginLogging, MqttAvailabilityPayload, MqttClient, Nullable } from "homebridge-plugin-utils";
-import { OVERRIDE_ADDRESS_ZONE_WARNING, UNREPORTED_CONTROLLER_RECORD, UNSUPPORTED_PROTECT_VERSION, canTransition, createConnectRetryPolicy, createLivestreamEpisodeLatch,
-  deviceInventory, isDisruptionExpected, isSupportedProtectVersion, resolveOverrideAddress, shouldResumeFromInducedReboot } from "./nvr-policy.ts";
+import { OVERRIDE_ADDRESS_ZONE_WARNING, UNREPORTED_CONTROLLER_RECORD, UNSUPPORTED_PROTECT_VERSION, canTransition, createConnectRetryPolicy, deviceInventory,
+  isDisruptionExpected, isSupportedProtectVersion, resolveOverrideAddress, shouldResumeFromInducedReboot } from "./nvr-policy.ts";
 import { PLATFORM_NAME, PLUGIN_NAME, PROTECT_NVR_REBOOT_RECENCY_MS } from "../settings.ts";
 import type { ProtectAccessory, ProtectAccessoryContext, ProtectDeviceTypes, ProtectDevices, ProtectProjectionMap } from "../types.ts";
-import { countActiveHksvRecordings, deviceEndpoints } from "./nvr-endpoints.ts";
+import { countActiveHksvRecordings, deviceEndpoints, hasRecordingEnabled } from "./nvr-endpoints.ts";
 import { describeDevice, deviceDisplayName } from "../devices/device-descriptor.ts";
 import { AmbientLightCapability } from "../devices/cameras/ambient-light.ts";
+import { DELEGATE_LINES } from "../media/stream-delegate.ts";
 import { DeviceRemovalCascade } from "./nvr-removal-cascade.ts";
 import { DiagnosticsHealthBridge } from "./nvr-health-bridge.ts";
 import { DoorbellCapability } from "../devices/cameras/doorbell.ts";
+import { LivestreamNarrator } from "./nvr-livestream-narration.ts";
 import type { NvrLifecyclePayload } from "../diagnostics.ts";
 import { ProtectCamera } from "../devices/cameras/camera.ts";
 import { ProtectCameraPackage } from "../devices/cameras/camera-package.ts";
@@ -131,20 +132,23 @@ export class ProtectNvr {
   // monitor they observe - and one home for all of them is what leaves that rule impossible to half-apply.
   private connectionSubscriptions: Disposable[];
   public readonly events: ProtectEventDispatch;
+  // The HKSV pause this controller told for the loss of its connection in flight: none while no loss is open, the level its pause line was written at, which also
+  // decides how its resume reads, or untold where no camera was recording when the connection was lost, which leaves the loss's return untold as well.
+  #footagePause: "debug" | "none" | "untold" | "warn" = "none";
   private hap: HAP;
   public readonly health: DiagnosticsHealthBridge;
   // The platform clock's timestamp of the last controller reboot we observed via the library's jitter-thresholded `controllerRebooted` event, or null until one is
   // seen this process. It is the settling-tail half of the `isDisruptionExpected` classification and stays private to this root: callers ask whether a disruption is
   // expected, never how recently a reboot landed. Not a controller clock: it is when WE observed the reboot, on our own wall clock.
   private lastRebootObservedAt: Nullable<number>;
-  // Per-episode quiet-classification latch for the per-camera livestream-disruption logs. The interruption edge records whether the episode should be logged quietly
-  // (the tail of an induced disruption or a recently-observed reboot); the recovery edge - which can no longer read the phase reliably - consumes that classification.
-  // Reclaimed on the camera's removal.
-  private readonly livestreamEpisodes = createLivestreamEpisodeLatch();
   private liveviews: Nullable<ProtectLiveviews>;
   public readonly log: HomebridgePluginLogging;
   public mqtt: Nullable<MqttClient>;
   private name: string;
+  // The livestream narration: each camera's livestream episode, told once whether the camera is interrupted alone or beside others, and each fallback of a
+  // livestream's route. Handed the camera lookup and the expectation decision as suppliers it reads at use time; the root tells it of a reboot it observed and of a
+  // camera it removed.
+  readonly #narrator: LivestreamNarrator;
   // The address override this controller's cameras resolve their RTSP URLs against, or null when none is configured or the configured one was set aside. Resolved once,
   // while the controller is configured at login.
   #overrideAddress: Nullable<string>;
@@ -153,16 +157,13 @@ export class ProtectNvr {
   // fire time; the reboot command itself and the phase moves run back here through its actions.
   public readonly reboot: RebootScheduler;
   // The device-removal cascade: the guards, the package-camera cascade, the device's cleanup and retirement, and the shared tail every removal of one of our
-  // accessories runs. Handed the controller's MAC and its state store as suppliers it pulls at use time; the acts the removal gate, the livestream-episode ledger and
-  // the event dispatcher own run back here through its actions.
+  // accessories runs. Handed the controller's MAC and its state store as suppliers it pulls at use time; the acts the removal gate, the livestream narration and the
+  // event dispatcher own run back here through its actions.
   readonly #removalCascade: DeviceRemovalCascade;
   // The removal-stability decision: whether destructive removal is currently allowed, and the graced scheduling of the removals it permits. Fed the controller's
   // good-state through #pushRemovalStability; every act it decides on runs through the actions it was constructed with, a removal through the device-removal cascade
   // and the sweep back here.
   public readonly removals: RemovalStabilityGate;
-  // The livestream fallback lines this controller has said. A direct route that stays out of reach is said once, and not again by every stream at every fallback.
-  // Cleared when the controller is seen to reboot: its streams start from scratch then, and what stood in the way before the reboot may not after it.
-  readonly #routeFallbacksSaid = new Set<string>();
   // Lifecycle phase. The SSOT for "what is this NVR doing right now?". Consumed by components that need to distinguish induced from organic disruption.
   // Mutated only through `transition()`, never directly.
   private _phase: NvrPhase;
@@ -286,8 +287,19 @@ export class ProtectNvr {
       address: this.config.address,
       clock: this.platform.clock,
       log: this.log,
-      // The same ownership question the per-camera narration below asks of the same graph, handed over as a predicate so the graph itself stays here.
+      // The same ownership question the livestream narration below asks of the same graph, handed over as a predicate so the graph itself stays here.
       ownsCamera: (cameraId: string): boolean => this.getDeviceById(cameraId) !== null,
+      signal: this.signal
+    });
+
+    // Initialize the livestream narration. It owns how every livestream episode and route fallback is told - the episode ledger, the grouping of cameras interrupted
+    // together and its timers - while the device graph stays here, reached through the camera lookup handed in below.
+    this.#narrator = new LivestreamNarrator({
+
+      cameraLog: (cameraId: string): Nullable<HomebridgePluginLogging> => this.getDeviceById(cameraId)?.log ?? null,
+      clock: this.platform.clock,
+      isDisruptionExpected: (): boolean => this.isDisruptionExpected,
+      log: this.log,
       signal: this.signal
     });
 
@@ -300,7 +312,7 @@ export class ProtectNvr {
       actions: {
 
         cancelPendingRemoval: (uuid: string): void => this.removals.cancelFor(uuid),
-        forgetCamera: (cameraId: string): void => this.livestreamEpisodes.forgetCamera(cameraId),
+        forgetCamera: (cameraId: string): void => this.#narrator.forgetCamera(cameraId),
         publishRemoval: (mac: string): void => this.#publishRemoval(mac),
         retireDevice: (device: ProtectDevice): void => this.events.retireDevice(device)
       },
@@ -359,10 +371,9 @@ export class ProtectNvr {
     // detaches on the terminal shutdown signal (which the SHUTDOWN handler below guarantees fires).
     this.health.wireDiagnostics();
 
-    // Wire the per-camera livestream-disruption narration and its episode ledger. Same once-per-NVR setup site as the health feeds above: past the address guard and
-    // detached on the terminal shutdown signal. The unifi-protect library's livestream-recovery channels are process-global, so this subscribes exactly once and never
-    // re-wires per reconnect.
-    this.wireLivestreamNarration();
+    // Wire the livestream narration. Same once-per-NVR setup site as the health feeds above: past the address guard and detached on the terminal shutdown signal. The
+    // unifi-protect library's livestream channels are process-global, so this subscribes exactly once and never re-wires per reconnect.
+    this.#narrator.wire();
 
     // Cleanly shut down on Homebridge exit.
     this.api.on(APIEvent.SHUTDOWN, () => void this.shutdown());
@@ -417,192 +428,6 @@ export class ProtectNvr {
 
     // Disconnect from the controller. This tears down active HomeKit streams, HKSV timeshift buffers, and the unifi-protect client connection.
     await this.disconnect();
-  }
-
-  /**
-   * Wire the user-facing per-camera narration of livestream disruptions and the episode ledger behind it, sourced from the unifi-protect library's process-global
-   * livestream-recovery diagnostics channels. The library owns the recovery protocol and publishes each episode's lifecycle on these channels; what this root does with
-   * them is decide how loudly each episode is told to the user and keep the ledger that keeps the two edges of one episode consistent.
-   *
-   * We subscribe each episode-terminal channel the library publishes for this concern. `recovery:started` (a stream was disrupted; the episode begins) opens the
-   * narration and latches the episode's quiet-or-loud classification, `recovery:recovered` (it resumed) closes it by consuming that classification, and
-   * `session:closed` (the stream ended, the policy having given up on it or its owner having let it go) is consumed for ledger hygiene alone - it drains the
-   * episode's latch entry, which keeps the ledger to episodes in flight; a give-up's narration belongs to the buffer's consume loop and its retry to the
-   * availability edge and the demand kicks, which is why that handler logs nothing. The health symptoms these same episodes feed go through the health bridge's
-   * own subscriptions, whose doc carries the channel-choice rationale.
-   *
-   * We also subscribe `route:fallback`, which the library publishes each time a livestream could not be read directly from the controller and is read through UniFi OS
-   * instead. The library says nothing to the user about it, which leaves the line to us: what stands in the way of the direct route stands in the way of every
-   * camera on the controller, and the controller says it once rather than each stream at every fallback. A fallback made while a stream is recovering waits on
-   * that stream's episode, because a line said then would report a route the stream is not on yet, and may never be on.
-   *
-   * The channels are process-global - shared by every `ProtectNvr` in this process - so each handler filters to this controller's cameras via `getDeviceById(cameraId)`
-   * and drops the rest (another controller's camera, or one we do not configure). A package-camera stream carries its PARENT camera's device id, so the lookup resolves
-   * the parent `ProtectCamera` and the log names the parent - correct, since there is no separate package-camera device to name.
-   */
-  private wireLivestreamNarration(): void {
-
-    // A livestream was disrupted and an episode begins. Surface it to the user at the level the classification below decides, so a stream in genuine trouble is
-    // visible while it is happening.
-    const onRecoveryStarted = (message: unknown): void => {
-
-      const payload = message as LivestreamRecoveryStartedPayload;
-      const camera = this.getDeviceById(payload.cameraId);
-
-      if(!camera) {
-
-        return;
-      }
-
-      // Classify whether to log this episode quietly, and record that so the recovery edge - which cannot read the phase reliably, the controller having returned by then
-      // - consults the same classification. The root's own expectation decision answers it, which is what keeps this episode's level and the recording arm's deferral
-      // level in agreement: an interruption observed while we are rebooting or shutting down is expected, and so is the post-return re-establishment blip of a controller
-      // reboot, whose recovery:started fires at episode entry seconds after the controller returned. This sits AFTER the ownership guard above: the unifi-protect
-      // library's recovery channels are process-global, so recording before the guard would latch every OTHER controller's cameras too, and our own forgetCamera (scoped
-      // to our removals) could never reclaim a foreign started-never-recovered entry.
-      const quiet = this.isDisruptionExpected;
-
-      this.livestreamEpisodes.record(payload.key, payload.cameraId, quiet);
-
-      // A reboot blips every camera and is already narrated once at the controller level, so the per-camera flurry drops to debug whether the reboot was induced or
-      // organic; a genuine single-camera drop on a controller that has not recently rebooted stays at warn - that one is in trouble and the noise is the signal.
-      if(quiet) {
-
-        camera.log.debug("The livestream was interrupted and is recovering.");
-      } else {
-
-        camera.log.warn("The livestream was interrupted and is recovering.");
-      }
-    };
-
-    // The disrupted livestream recovered. Report the resolution and how long media was absent. `Math.max(1, ...)` avoids a nonsensical "0 s" on a sub-second recovery.
-    const onRecoveryRecovered = (message: unknown): void => {
-
-      const payload = message as LivestreamRecoveryRecoveredPayload;
-      const camera = this.getDeviceById(payload.cameraId);
-
-      if(!camera) {
-
-        return;
-      }
-
-      // The current phase is not a reliable classification proxy here (the controller has returned), so the quiet/loud value latched at the interruption edge - not
-      // this.phase - decides the level. Consume drains the entry; a never-recovered episode is reclaimed by forgetCamera on the camera's removal.
-      const { narration, quiet } = this.livestreamEpisodes.consume(payload.key);
-      const recoveredAfter = formatSeconds(Math.max(1, payload.downtimeMs / 1000));
-
-      // Mirror the interruption edge: the per-camera recovery of a reboot's tail (induced or recently observed) is debug, since the library narrates the controller-level
-      // recovery; a genuine single-camera drop stays warn.
-      if(quiet) {
-
-        camera.log.debug("The livestream has recovered after %s.", recoveredAfter);
-      } else {
-
-        camera.log.warn("The livestream has recovered after %s.", recoveredAfter);
-      }
-
-      // The stream is back. A fallback it made while it was recovering names the route it came back on, and is said now.
-      narration?.();
-    };
-
-    // The stream ended - the third episode terminal. The recovery policy gave up on it, or its owner let it go, as the timeshift buffer does when a camera drops
-    // offline. The buffer's consume loop already narrates a give-up to the user, and the retry belongs to the availability edge and the demand kicks, which leaves
-    // this handler one duty: draining the episode's latch entry, and with it any narration the episode held for a recovery that will not come. Entries are recorded
-    // only for our own cameras behind the started-edge ownership guard, which makes a foreign controller's key simply absent here and the consume a no-op - the
-    // drain needs no guard of its own to stay scoped.
-    const onSessionClosed = (message: unknown): void => {
-
-      this.livestreamEpisodes.consume((message as LivestreamSessionClosedPayload).key);
-    };
-
-    // Say a controller-wide fallback line, once for each distinct line until the controller is next seen to reboot.
-    const sayOnce = (level: "info" | "warn", line: string): void => {
-
-      if(this.#routeFallbacksSaid.has(line)) {
-
-        return;
-      }
-
-      this.#routeFallbacksSaid.add(line);
-      this.log[level](line);
-    };
-
-    // A livestream fell back from its direct route. A stream that falls back stays on the route through UniFi OS until it next reconnects, and nothing later
-    // reports it, which makes this line the only record of the route it is on: every fallback of a stream that is running is said at info or above. A controller
-    // that offered no direct address and a direct connection that could not be opened are the controller's to say, once for each distinct line. A direct connection
-    // that opened and carried no video is that one camera's, said under the camera each time.
-    const onRouteFallback = (message: unknown): void => {
-
-      const payload = message as LivestreamRouteFallbackPayload;
-      const camera = this.getDeviceById(payload.cameraId);
-
-      if(!camera) {
-
-        return;
-      }
-
-      const port = (payload.port === null) ? "" : " (TCP " + payload.port.toString() + ")";
-      let say: () => void;
-
-      switch(payload.reason) {
-
-        case "noDirectAddress": {
-
-          say = (): void => sayOnce("info", "The Protect controller did not offer a direct livestream connection. Reading livestreams through UniFi OS instead.");
-
-          break;
-        }
-
-        case "noMedia": {
-
-          say = (): void => camera.log.info("The direct livestream connection carried no video. Reading this camera's livestream through UniFi OS until it next " +
-            "reconnects.");
-
-          break;
-        }
-
-        // The direct connection never opened. While a disruption is expected, a restarting controller whose media server is not answering yet is the likely
-        // reason, and advice to check the port would be a false alarm, which is why that fallback is said as the restart's. At any other time the port may be open
-        // and the media server not answering, which is why the line asks the user to check it rather than calling it closed.
-        case "unreachable": {
-
-          if(this.isDisruptionExpected) {
-
-            say = (): void => sayOnce("info", "The Protect controller's livestream port" + port + " was not answering while the controller restarted. Reading " +
-              "livestreams through UniFi OS until they next reconnect.");
-
-            break;
-          }
-
-          say = (): void => sayOnce("warn", "Unable to reach the Protect controller's livestream port" + port + ". Reading livestreams through UniFi OS instead. " +
-            "Check that Homebridge can reach that port on the controller.");
-
-          break;
-        }
-      }
-
-      // A stream that is recovering is on no route yet, which is why its episode holds the line: it is said when the stream is back, and dropped when the stream
-      // ends instead. A stream with no recovery in progress is a new one, and its line is said at once.
-      if(!this.livestreamEpisodes.holdNarration(payload.key, say)) {
-
-        say();
-      }
-    };
-
-    protectChannels.livestreamRecoveryStarted.subscribe(onRecoveryStarted);
-    protectChannels.livestreamRecoveryRecovered.subscribe(onRecoveryRecovered);
-    protectChannels.livestreamSessionClosed.subscribe(onSessionClosed);
-    protectChannels.livestreamRouteFallback.subscribe(onRouteFallback);
-
-    // Detach every subscription on the terminal shutdown signal, mirroring the API-health feed. The unifi-protect library's channels are global and outlive any single
-    // client, so an explicit unsubscribe on shutdown is what keeps these subscriptions leak-free.
-    this.signal.addEventListener("abort", () => {
-
-      protectChannels.livestreamRecoveryStarted.unsubscribe(onRecoveryStarted);
-      protectChannels.livestreamRecoveryRecovered.unsubscribe(onRecoveryRecovered);
-      protectChannels.livestreamSessionClosed.unsubscribe(onSessionClosed);
-      protectChannels.livestreamRouteFallback.unsubscribe(onRouteFallback);
-    }, { once: true });
   }
 
   /**
@@ -913,7 +738,7 @@ export class ProtectNvr {
     this.connectionSubscriptions = [
 
       ...this.health.wireClient(this.client.connection),
-      this.client.connection.on("controllerLost", () => this.publishLifecycle("controllerLost")),
+      this.client.connection.on("controllerLost", () => this.onControllerLost()),
       this.client.connection.on("controllerRebooted", () => this.onControllerRebooted()),
       this.client.connection.on("controllerRecovered", () => this.onControllerRecovered())
     ];
@@ -930,8 +755,8 @@ export class ProtectNvr {
 
     this.publishLifecycle("controllerRebooted");
 
-    // What kept livestreams off the direct route before the reboot may not after it, which frees each fallback line to be said again.
-    this.#routeFallbacksSaid.clear();
+    // The livestream narration closes the window gathering the reboot's interruptions and frees each route fallback line to be said again.
+    this.#narrator.noteControllerRebooted();
 
     // Every reboot re-adopts and restarts each camera's stream from scratch, so clear each camera's accumulated probesize self-tuning - a per-camera latch that at its
     // permanent ceiling arms no auto-reset and otherwise persists for the life of the delegate. We accept one baseline re-tune per reboot on a chronically-flaky camera
@@ -950,11 +775,60 @@ export class ProtectNvr {
     }
   }
 
-  // The connection returned to healthy after a loss. This handler's sole duty is publishing the controllerRecovered lifecycle milestone; the induced-reboot resume is
-  // driven by the connection's recovery edge in startConnectionObserver (the same non-healthy -> healthy edge this recovery represents).
+  /* The connection was concluded lost, which the library announces at an episode's first loss and again whenever the loss changes its class. Beside the lifecycle
+   * milestone, the episode's first loss tells the HKSV pause once for every camera, where any camera has recording on, since only the controller sees them all and
+   * each camera's own pause goes to debug. The level is read once, at the loss, and latched for the episode: a loss the controller expects, an induced reboot or a
+   * reboot's settling tail, is told at debug, and any other at warn. A later announcement of the same episode tells nothing more.
+   */
+  private onControllerLost(): void {
+
+    this.publishLifecycle("controllerLost");
+
+    if(this.#footagePause !== "none") {
+
+      return;
+    }
+
+    if(!hasRecordingEnabled(this.configuredDevices)) {
+
+      this.#footagePause = "untold";
+
+      return;
+    }
+
+    this.#footagePause = this.isDisruptionExpected ? "debug" : "warn";
+    this.log[this.#footagePause](DELEGATE_LINES.recordingPausedController);
+  }
+
+  // The connection returned to healthy after a loss. This handler publishes the controllerRecovered lifecycle milestone and closes the HKSV pause the loss told, at
+  // debug where its pause went to debug and at info otherwise, since a return is good news; the induced-reboot resume is driven by the connection's recovery edge in
+  // startConnectionObserver (the same non-healthy -> healthy edge this recovery represents).
   private onControllerRecovered(): void {
 
     this.publishLifecycle("controllerRecovered");
+
+    const pause = this.#footagePause;
+
+    this.#footagePause = "none";
+
+    switch(pause) {
+
+      case "debug":
+
+        this.log.debug(DELEGATE_LINES.recordingResumed);
+
+        break;
+
+      case "warn":
+
+        this.log.info(DELEGATE_LINES.recordingResumed);
+
+        break;
+
+      default:
+
+        break;
+    }
   }
 
   // Return from our own induced reboot to steady-state operation, called by startConnectionObserver on the connection's recovery edge (a non-healthy -> healthy

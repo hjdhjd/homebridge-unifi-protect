@@ -1,12 +1,13 @@
 /* Copyright(C) 2017-2026, HJD (https://github.com/hjdhjd). All rights reserved.
  *
  * nvr.test.ts: Unit tests for the controller root's pure decision logic - the startup-resilient connect retry policy, the request-outcome classifier, the
- * removal-stability arithmetic, the disruption-expectation gating (the classification, its induced and recency halves, and the episode-latch), the induced-reboot resume
- * decision, the scheduled-reboot arithmetic with the recording-count rule behind its deferral and the span of its expected return, and the address override rule - plus
- * the NvrHealth connection-input mapping those drive, and the real controller root's disabled-controller path, its stability sweep's liveviews pass, its connect retry,
- * its address override, the accessory cache saves its adoption asks for, the name it adds a camera under when the camera's own name sanitizes to nothing or the user gave
- * it a custom name, its removal of a package camera whose parent is gone, its device-removal cascade: the guards that leave an accessory alone, the name each removal is
- * logged under, the package camera a removal takes with it, and what a removal releases, the lines its client logger shows through a scheduled reboot, and its stop.
+ * removal-stability arithmetic, the disruption-expectation gating (the classification, its induced and recency halves, the episode latch and the grouping of livestream
+ * interruptions), the induced-reboot resume decision, the scheduled-reboot arithmetic with the recording-count rule behind its deferral and the span of its expected
+ * return, and the address override rule - plus the NvrHealth connection-input mapping those drive, and the real controller root's disabled-controller path, its stability
+ * sweep's liveviews pass, its connect retry, its address override, the accessory cache saves its adoption asks for, the name it adds a camera under when the camera's own
+ * name sanitizes to nothing or the user gave it a custom name, its removal of a package camera whose parent is gone, its device-removal cascade: the guards that leave an
+ * accessory alone, the name each removal is logged under, the package camera a removal takes with it, and what a removal releases, how it tells each camera's livestream
+ * episode, the lines its client logger shows through a scheduled reboot, and its stop.
  *
  * ProtectNvr itself is a composition root: its constructor stands up the event handler and the controller logging, and it transitively owns the entire device and
  * media graph. The response is to keep the *decisions* it makes in a pure leaf module (nvr-policy.ts) and assert those here, exercising the controller's real
@@ -26,29 +27,31 @@ import { ACCESSORY_SAVE_WINDOW_MS, APIEvent, retry } from "homebridge-plugin-uti
 import type { ConnectFailure, ConnectFailureType } from "./nvr-policy.ts";
 import type { ConnectOptions, ProtectCameraConfig, ProtectClient, ProtectLogging, ProtectNvrConfig, ProtectSensorConfig } from "unifi-protect";
 import { G2_PRO_CHANNELS, G6_PRO_ENTRY_CHANNELS } from "../camera.fixtures.ts";
-import { PROTECT_DEVICE_REMOVAL_DELAY_INTERVAL, PROTECT_NVR_REBOOT_CONFIRM_GRACE_MS, PROTECT_NVR_REBOOT_INTERVAL, PROTECT_NVR_REBOOT_MIN_INTERVAL,
-  PROTECT_NVR_REBOOT_RECENCY_MS, PROTECT_NVR_REMOVAL_STABILITY_WINDOW } from "../settings.ts";
+import { PROTECT_DEVICE_REMOVAL_DELAY_INTERVAL, PROTECT_LIVESTREAM_GROUP_STRAGGLER_MS, PROTECT_LIVESTREAM_GROUP_WINDOW_MS, PROTECT_NVR_REBOOT_CONFIRM_GRACE_MS,
+  PROTECT_NVR_REBOOT_INTERVAL, PROTECT_NVR_REBOOT_MIN_INTERVAL, PROTECT_NVR_REBOOT_RECENCY_MS, PROTECT_NVR_REMOVAL_STABILITY_WINDOW } from "../settings.ts";
 import { PROTECT_REBOOT_ANTICIPATION_WINDOW_MS, PROTECT_RECOVERY_BACKOFF_KNOWN_MS, PROTECT_RECOVERY_BACKOFF_UNKNOWN_MS, PROTECT_RECOVERY_REFUSAL_SCHEDULE_MS,
   PROTECT_RECOVERY_STEADY_INTERVAL_MS, ProtectAbortedError, ProtectAuthError, ProtectAuthorizationError, ProtectBootstrapError, ProtectCertificateError,
   ProtectConfigurationError, ProtectNetworkError, ProtectProtocolError, ProtectRequestError, ProtectStallError, ProtectThrottledError, ProtectTimeoutError,
   channels as protectChannels } from "unifi-protect";
 import { REBOOT_EXPECTED_RETURN_MS, UNREPORTED_CONTROLLER_RECORD, canTransition, classifyRebootAttempt, computeInitialRebootDelay, computeStableSince,
-  connectFailureReading, countActiveRecordingViews, createConnectRetryPolicy, createLivestreamEpisodeLatch, isDisruptionExpected, isInducedDisruption,
-  isRequestForController, isStabilityWindowElapsed, isSuccessfulRequest, isSupportedProtectVersion, isWithinRebootRecency, resolveOverrideAddress,
+  connectFailureReading, countActiveRecordingViews, createConnectRetryPolicy, createLivestreamEpisodeLatch, createLivestreamGroupPolicy, isDisruptionExpected,
+  isInducedDisruption, isRequestForController, isStabilityWindowElapsed, isSuccessfulRequest, isSupportedProtectVersion, isWithinRebootRecency, resolveOverrideAddress,
   shouldResumeFromInducedReboot } from "./nvr-policy.ts";
 import { TEST_CLOCK_EPOCH, TestConnection, makeConnectedClient, makeNvrConfig, makeRootPlatform, makeTestNvr, restoreAccessories } from "./testing.helpers.ts";
-import { TestClock, TestMqttClient, TestMqttClientFactory, assertNoUnhandledRejections, expectAt, formatLogEntry, linesAt, logCount, loggedAt, settle,
-  settlePastMqttEnd, settleUntil } from "homebridge-plugin-utils/testing";
+import { TestClock, TestMqttClient, TestMqttClientFactory, assertNoUnhandledRejections, capturingLog, expectAt, formatLogEntry, linesAt, logCount, loggedAt,
+  settle, settlePastMqttEnd, settleUntil } from "homebridge-plugin-utils/testing";
 import type { TestHomebridgeApi, TestLogEntry } from "homebridge-plugin-utils/testing";
-import { TestStateStore, accessoryUuid, makeProtectState, makeTestAccessory } from "../testing.helpers.ts";
+import { TestStateStore, TestStreamingDelegate, accessoryUuid, makeProtectState, makeRecordingDelegateDouble, makeTestAccessory } from "../testing.helpers.ts";
 import { describe, test } from "node:test";
 import { makeCameraConfig, makeSensorConfig } from "../devices/testing.helpers.ts";
+import { LivestreamNarrator } from "./nvr-livestream-narration.ts";
 import type { Nullable } from "homebridge-plugin-utils";
 import { NvrHealth } from "./nvr-health.ts";
 import type { NvrPhase } from "./nvr.ts";
 import type { ProtectAccessory } from "../types.ts";
 import { ProtectCamera } from "../devices/cameras/camera.ts";
 import { ProtectNvr } from "./nvr.ts";
+import type { StreamingDelegate } from "../media/stream-delegate.ts";
 import type { TestProtectNvr } from "./testing.helpers.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -691,48 +694,58 @@ describe("livestream disruption gating", () => {
     assert.equal(isDisruptionExpected({ lastRebootMs: null, nowMs: 0, phase: "running", windowMs }), false);
   });
 
-  // The core latch protocol: the recovery edge reads the quiet/loud classification the interruption edge recorded, and the read drains the slot so a re-used key cannot
-  // leak a prior episode's classification into a later one.
-  test("the latch returns the recorded classification and drains on consume", () => {
+  // A camera holding several streams open is one camera: its episode opens at its first stream, which latches the classification, and ends at its last, reporting the
+  // longest downtime among the streams that recovered.
+  test("the latch opens a camera's episode at its first stream and ends it at its last, with the longest downtime", () => {
 
     const latch = createLivestreamEpisodeLatch();
 
-    latch.record("key1", "camA", true);
-    assert.equal(latch.consume("key1").quiet, true);
-
-    // The first consume drained the slot, so a second consume of the same key sees no entry and defaults to the loud, genuine-drop level.
-    assert.equal(latch.consume("key1").quiet, false);
+    assert.equal(latch.record("camA:0", "camA", false), true, "the first stream opens the camera's episode");
+    assert.equal(latch.record("camA:1", "camA", true), false, "a second stream joins it");
+    assert.equal(latch.consume("camA:0", { cameraId: "camA", downtimeMs: 3000 }), null, "the camera's episode stays open while a stream does");
+    assert.deepEqual(latch.consume("camA:1", { cameraId: "camA", downtimeMs: 1000 }), { cameraId: "camA", downtimeMs: 3000, narrations: [], quiet: false },
+      "the last stream ends it, with the longest downtime and the first stream's classification");
+    assert.equal(latch.record("camA:0", "camA", true), true, "and the camera's next interruption opens a new episode");
   });
 
-  // An unrecorded key (a recovery with no matching interruption, e.g. a foreign controller's key our guard never recorded) defaults to the loud level, and an explicitly
-  // loud classification round-trips as loud too.
-  test("the latch defaults an unrecorded key to loud", () => {
+  // A stream that ends without recovering carries no downtime, so a camera none of whose streams recovered ends with none, and one recovered stream is enough for the
+  // camera to end recovered, whichever stream leaves last.
+  test("a camera whose streams all ended without recovering ends with no downtime, and one recovered stream ends it recovered", () => {
 
     const latch = createLivestreamEpisodeLatch();
 
-    assert.equal(latch.consume("absent").quiet, false);
+    latch.record("camA:0", "camA", false);
+    latch.record("camA:1", "camA", false);
+    latch.consume("camA:0", { cameraId: "camA" });
 
-    latch.record("key1", "camA", false);
-    assert.equal(latch.consume("key1").quiet, false);
+    assert.deepEqual(latch.consume("camA:1", { cameraId: "camA" }), { cameraId: "camA", downtimeMs: null, narrations: [], quiet: false },
+      "every stream let go leaves nothing recovered");
+
+    latch.record("camA:0", "camA", false);
+    latch.record("camA:1", "camA", false);
+    latch.consume("camA:0", { cameraId: "camA", downtimeMs: 2000 });
+
+    assert.equal(latch.consume("camA:1", { cameraId: "camA" })?.downtimeMs, 2000, "a recovered stream ends the camera recovered though another was let go last");
   });
 
-  // A single camera can run concurrent livestream sessions under distinct pool keys (e.g. an HKSV record channel and a Home-app live view on another lens). Per-key
-  // keying gives each session its own slot, so the second-and-later recoveries during a reboot read their own classification rather than aliasing onto a shared cameraId
-  // slot.
-  test("the latch isolates concurrent sessions of one camera by key", () => {
+  // A recovery the ledger does not hold, a foreign stream or one whose camera's removal reclaimed it, is an episode of its own told as a genuine drop where its camera
+  // holds nothing else open, and an end it does not hold says nothing.
+  test("a recovery the latch does not hold ends a genuine drop of its own where its camera holds nothing else open", () => {
 
     const latch = createLivestreamEpisodeLatch();
+
+    assert.deepEqual(latch.consume("absent", { cameraId: "camA", downtimeMs: 1000 }), { cameraId: "camA", downtimeMs: 1000, narrations: [], quiet: false },
+      "an unrecorded recovery reads as a genuine drop");
+    assert.equal(latch.consume("absent", { cameraId: "camA" }), null, "an unrecorded end says nothing");
 
     latch.record("camA:0", "camA", true);
-    latch.record("camA:1", "camA", false);
 
-    assert.equal(latch.consume("camA:0").quiet, true);
-    assert.equal(latch.consume("camA:1").quiet, false);
+    assert.equal(latch.consume("absent", { cameraId: "camA", downtimeMs: 1000 }), null, "a camera with a stream open is told at that stream's end");
   });
 
-  // forgetCamera reclaims every entry for the named camera (the removal-chokepoint cleanup that prevents a started-but-never-recovered episode from leaking) and leaves
-  // other cameras' entries untouched.
-  test("forgetCamera reclaims only the named camera's entries", () => {
+  // forgetCamera reclaims every stream of the named camera (the removal-chokepoint cleanup that keeps a started-but-never-recovered episode from leaking) and leaves
+  // other cameras' streams untouched, so a reclaimed stream's recovery reads as a genuine drop rather than its old classification.
+  test("forgetCamera reclaims only the named camera's streams", () => {
 
     const latch = createLivestreamEpisodeLatch();
 
@@ -741,41 +754,157 @@ describe("livestream disruption gating", () => {
 
     latch.forgetCamera("camA");
 
-    assert.equal(latch.consume("camA:0").quiet, false);
-    assert.equal(latch.consume("camB:0").quiet, true);
+    assert.equal(latch.consume("camA:0", { cameraId: "camA", downtimeMs: 1000 })?.quiet, false, "the reclaimed stream's recovery is a genuine drop");
+    assert.equal(latch.consume("camB:0", { cameraId: "camB", downtimeMs: 1000 })?.quiet, true, "another camera keeps its classification");
   });
 
-  // A re-used key records over the prior slot, so a recovery reads the current episode's classification, never a stale one from a prior episode sharing the same key.
-  test("recording a key overwrites a stale classification for that key", () => {
-
-    const latch = createLivestreamEpisodeLatch();
-
-    latch.record("camA:0", "camA", true);
-    latch.record("camA:0", "camA", false);
-
-    assert.equal(latch.consume("camA:0").quiet, false);
-  });
-
-  // A narration is held on an open episode alone and comes back with that episode's one read. A key with no open episode holds nothing, which is how its caller knows
-  // to say the line at once, and a new episode for the key starts with nothing held.
-  test("the latch holds a narration on an open episode alone, hands it back once, and drops it when the key is recorded again", () => {
+  // A narration is held on an open stream alone and comes back once with its camera's recovered end. A key with no open stream holds nothing, which is how its caller
+  // knows to say the line at once, a stream let go drops what it held, and a stream recorded again starts with nothing held.
+  test("the latch holds a narration on an open stream alone, hands it back with its camera's recovery, and drops it otherwise", () => {
 
     const latch = createLivestreamEpisodeLatch();
     const say = (): void => { /* A marker the row compares by reference. */ };
 
-    assert.equal(latch.holdNarration("absent", say), false, "nothing is held for a key with no open episode");
+    assert.equal(latch.holdNarration("absent", say), false, "nothing is held for a key with no open stream");
 
     latch.record("key1", "camA", false);
 
-    assert.equal(latch.holdNarration("key1", say), true, "an open episode holds it");
-    assert.equal(latch.consume("key1").narration, say, "the read hands back what was held");
-    assert.equal(latch.consume("key1").narration, null, "and drains it");
+    assert.equal(latch.holdNarration("key1", say), true, "an open stream holds it");
+    assert.deepEqual(latch.consume("key1", { cameraId: "camA", downtimeMs: 1000 })?.narrations, [say], "the camera's recovery hands back what was held");
+
+    latch.record("key1", "camA", false);
+    latch.holdNarration("key1", say);
+
+    assert.deepEqual(latch.consume("key1", { cameraId: "camA" })?.narrations, [], "a stream let go drops what it held");
 
     latch.record("key1", "camA", false);
     latch.holdNarration("key1", say);
     latch.record("key1", "camA", false);
 
-    assert.equal(latch.consume("key1").narration, null, "a new episode for the key starts with nothing held");
+    assert.deepEqual(latch.consume("key1", { cameraId: "camA", downtimeMs: 1000 })?.narrations, [], "a stream recorded again starts with nothing held");
+  });
+
+  /* The group policy decides how each camera's episode is told and which timer to arm, and the rows below drive it directly, handing each timer's end back by hand as
+   * its owner would. An expected episode is its camera's alone, at debug. Unexpected interruptions gather for a window, and what the window gathered is told at its
+   * close: a group of two or more by the controller, each camera at debug, and a lone camera at warn, with its recovery inside the window at info.
+   */
+  test("an expected episode is told by its camera at debug, its interruption and its recovery alike", () => {
+
+    const policy = createLivestreamGroupPolicy();
+
+    assert.deepEqual(policy.interrupted("camA", true), [{ cameraId: "camA", kind: "interrupted", level: "debug" }], "the interruption at once, at debug");
+    assert.deepEqual(policy.ended({ cameraId: "camA", downtimeMs: 1000, narrations: [], quiet: true }),
+      [{ cameraId: "camA", downtimeMs: 1000, kind: "recovered", level: "debug", narrations: [] }], "and its recovery at debug");
+  });
+
+  test("a lone interruption waits for its window and is told by its camera, its recovery inside the window following at info", () => {
+
+    const policy = createLivestreamGroupPolicy();
+    const say = (): void => { /* A marker the row compares by reference. */ };
+
+    assert.deepEqual(policy.interrupted("camA", false), [{ delayMs: PROTECT_LIVESTREAM_GROUP_WINDOW_MS, group: 0, kind: "arm", timer: "window" }],
+      "the interruption arms the window and says nothing yet");
+    assert.deepEqual(policy.ended({ cameraId: "camA", downtimeMs: 1000, narrations: [say], quiet: false }),
+      [{ delayMs: PROTECT_LIVESTREAM_GROUP_STRAGGLER_MS, group: 0, kind: "arm", timer: "straggler" }], "a recovery inside the window waits for it too");
+    assert.deepEqual(policy.windowElapsed(0), [ { group: 0, kind: "clear", timer: "straggler" }, { cameraId: "camA", kind: "interrupted", level: "warn" },
+      { cameraId: "camA", downtimeMs: 1000, kind: "recovered", level: "info", narrations: [say] } ], "the lone camera warns, then tells its recovery at info");
+
+    policy.interrupted("camB", false);
+    policy.windowElapsed(1);
+
+    assert.deepEqual(policy.ended({ cameraId: "camB", downtimeMs: 4000, narrations: [], quiet: false }),
+      [{ cameraId: "camB", downtimeMs: 4000, kind: "recovered", level: "info", narrations: [] }], "a lone camera's recovery after its window is told at info");
+  });
+
+  test("cameras interrupted inside one window are told once by the controller, each at debug, and their recovery once when the last recovers", () => {
+
+    const policy = createLivestreamGroupPolicy();
+
+    policy.interrupted("camA", false);
+
+    assert.deepEqual(policy.interrupted("camB", false), [], "a second camera joins the open window");
+    assert.deepEqual(policy.windowElapsed(0), [ { count: 2, kind: "groupInterrupted" }, { cameraId: "camA", kind: "interrupted", level: "debug" },
+      { cameraId: "camB", kind: "interrupted", level: "debug" } ], "the controller tells the group, each camera at debug");
+    assert.deepEqual(policy.ended({ cameraId: "camA", downtimeMs: 2000, narrations: [], quiet: false }),
+      [ { delayMs: PROTECT_LIVESTREAM_GROUP_STRAGGLER_MS, group: 0, kind: "arm", timer: "straggler" },
+        { cameraId: "camA", downtimeMs: 2000, kind: "recovered", level: "debug", narrations: [] } ], "the first recovery arms the straggler wait, at debug");
+    assert.deepEqual(policy.ended({ cameraId: "camB", downtimeMs: 3000, narrations: [], quiet: false }),
+      [ { cameraId: "camB", downtimeMs: 3000, kind: "recovered", level: "debug", narrations: [] }, { group: 0, kind: "clear", timer: "straggler" },
+        { count: 2, kind: "groupRecovered" } ], "the last recovery ends the group, told once by the controller");
+  });
+
+  test("a camera still down when the straggler wait ends is told at warn and recovers on its own at info", () => {
+
+    const policy = createLivestreamGroupPolicy();
+
+    for(const camera of [ "camA", "camB", "camC" ]) {
+
+      policy.interrupted(camera, false);
+    }
+
+    policy.windowElapsed(0);
+    policy.ended({ cameraId: "camA", downtimeMs: 1000, narrations: [], quiet: false });
+    policy.ended({ cameraId: "camB", downtimeMs: 1000, narrations: [], quiet: false });
+
+    assert.deepEqual(policy.stragglerElapsed(0), [ { count: 2, kind: "groupRecovered" }, { cameraId: "camC", kind: "interrupted", level: "warn" } ],
+      "the group's recovery counts the cameras that recovered, and the straggler is named");
+    assert.deepEqual(policy.ended({ cameraId: "camC", downtimeMs: 15000, narrations: [], quiet: false }),
+      [{ cameraId: "camC", downtimeMs: 15000, kind: "recovered", level: "info", narrations: [] }], "and its recovery is its own, at info");
+  });
+
+  test("a group none of whose cameras recovered tells no recovery, and a camera interrupted again inside its window is counted once", () => {
+
+    const policy = createLivestreamGroupPolicy();
+
+    policy.interrupted("camA", false);
+    policy.interrupted("camB", false);
+    policy.ended({ cameraId: "camA", downtimeMs: 1000, narrations: [], quiet: false });
+
+    assert.deepEqual(policy.interrupted("camA", false), [], "camA interrupted again waits in the same window");
+    assert.deepEqual(policy.windowElapsed(0)[0], { count: 2, kind: "groupInterrupted" }, "and is counted once");
+
+    policy.ended({ cameraId: "camA", downtimeMs: null, narrations: [], quiet: false });
+
+    assert.deepEqual(policy.ended({ cameraId: "camB", downtimeMs: null, narrations: [], quiet: false }), [{ group: 0, kind: "clear", timer: "straggler" }],
+      "every camera let go ends the group with no recovery to tell");
+  });
+
+  test("a reboot closes the gathering window at once and keeps the group waiting for its recovery", () => {
+
+    const policy = createLivestreamGroupPolicy();
+
+    policy.interrupted("camA", false);
+    policy.interrupted("camB", false);
+
+    assert.deepEqual(policy.rebooted(), [ { group: 0, kind: "clear", timer: "window" }, { count: 2, kind: "groupInterrupted" },
+      { cameraId: "camA", kind: "interrupted", level: "debug" }, { cameraId: "camB", kind: "interrupted", level: "debug" } ], "the window closes at the reboot");
+    assert.deepEqual(policy.rebooted(), [], "a reboot with no window open closes nothing");
+    assert.deepEqual(policy.windowElapsed(0), [], "and the closed window's timer, had it fired, would tell nothing again");
+
+    policy.ended({ cameraId: "camA", downtimeMs: 1000, narrations: [], quiet: false });
+
+    assert.deepEqual(policy.ended({ cameraId: "camB", downtimeMs: 1000, narrations: [], quiet: false }).at(-1), { count: 2, kind: "groupRecovered" },
+      "the group's recovery is told across the reboot");
+  });
+
+  test("a removed camera leaves its groups, a group it empties goes with its timers, and one it leaves complete is told", () => {
+
+    const policy = createLivestreamGroupPolicy();
+
+    policy.interrupted("camA", false);
+
+    assert.deepEqual(policy.forgetCamera("camA"), [{ group: 0, kind: "clear", timer: "window" }], "the emptied group clears its window");
+    assert.deepEqual(policy.windowElapsed(0), [], "and tells nothing");
+
+    policy.interrupted("camB", false);
+    policy.interrupted("camC", false);
+    policy.windowElapsed(1);
+    policy.ended({ cameraId: "camB", downtimeMs: 1000, narrations: [], quiet: false });
+
+    assert.deepEqual(policy.forgetCamera("camC"), [ { group: 1, kind: "clear", timer: "straggler" }, { count: 1, kind: "groupRecovered" } ],
+      "the group the removal left complete tells its recovery");
+    assert.deepEqual(policy.ended({ cameraId: "camC", downtimeMs: 1000, narrations: [], quiet: false }),
+      [{ cameraId: "camC", downtimeMs: 1000, kind: "recovered", level: "info", narrations: [] }], "and a removed camera's late recovery is its own");
   });
 });
 
@@ -2192,6 +2321,29 @@ const PORCH = adopted(makeCameraConfig({ channels: G2_PRO_CHANNELS, id: "camera-
 const FRONT_DOOR = adopted(makeCameraConfig({ channels: G6_PRO_ENTRY_CHANNELS, featureFlags: { hasPackageCamera: true, isDoorbell: true }, id: "camera-front-door",
   mac: "74ACB9000001", name: "Front Door" }));
 
+// More cameras, for the rows that interrupt several at once.
+const GARAGE = adopted(makeCameraConfig({ channels: G2_PRO_CHANNELS, id: "camera-garage", mac: "74ACB9000102", name: "Garage Camera" }));
+const YARD = adopted(makeCameraConfig({ channels: G2_PRO_CHANNELS, id: "camera-yard", mac: "74ACB9000103", name: "Yard Camera" }));
+
+// The prefix the controller's own lines carry, and the HKSV pause and resume it tells for every camera.
+const CONTROLLER_PREFIX = "Test Controller [UniFi Dream Machine SE]: ";
+const FOOTAGE_PAUSED = "HKSV: event footage is unavailable until the Protect controller is reachable again.";
+const FOOTAGE_RESUMED = "HKSV: event footage is available again.";
+
+// Turn HomeKit's recording on for one of a root's cameras, through the recording-delegate double on the streaming double the test platform builds it.
+function recordOn(root: ProtectNvr, camera: ProtectCameraConfig): void {
+
+  const device = root.getDeviceById(camera.id);
+
+  assert.ok((device instanceof ProtectCamera) && (device.stream instanceof TestStreamingDelegate), "the camera stands on the streaming double");
+
+  device.stream.hksv = makeRecordingDelegateDouble({ isRecording: true }) as unknown as StreamingDelegate["hksv"];
+}
+
+// Every line logged above debug since the mark, each with its level.
+const said = (logEntries: readonly TestLogEntry[], mark: number): string[][] => logEntries.slice(mark).filter((entry) => entry.level !== "debug").
+  map((entry) => [ entry.level, formatLogEntry(entry) ]);
+
 /* Log a real controller root in over the controller double's platform: the row's accessories restored onto the bridge first, as Homebridge restores its cache before
  * the plugin logs in, and the row's camera and sensor records in the store the root connects to. The controller reports an uptime starting now, so the removal
  * gate stays unsettled and its stability sweep never runs, and nothing but the row's own removal reaches the platform. stop ends the run: Homebridge's shutdown, the
@@ -3384,8 +3536,8 @@ describe("the device-removal cascade", () => {
 
   /* A livestream episode a camera opens is closed by its recovery, and one the camera's removal leaves open is reclaimed with it. A controller reboot the root observes
    * makes the episode the camera opens a quiet one, the camera is removed with the episode still open and adopted again, and its recovery is then published: an
-   * episode the removal reclaimed reads as a new, unclassified one, so the recovery is said at warn. Every episode this row opens is closed before it ends, so nothing
-   * it published is left open on the process-global channels.
+   * episode the removal reclaimed reads as a new, unclassified one, so the recovery is said as a genuine drop's, at info. Every episode this row opens is closed
+   * before it ends, so nothing it published is left open on the process-global channels.
    */
   test("removal reclaims the livestream episode a removed camera left open", async () => {
 
@@ -3414,12 +3566,334 @@ describe("the device-removal cascade", () => {
       protectChannels.livestreamRecoveryRecovered.publish({ cameraId: PORCH.id, downtimeMs: 1000, key });
 
       assert.deepEqual(logEntries.slice(recovered).map((entry) => [ entry.level, formatLogEntry(entry) ]),
-        [[ "warn", "Porch Camera [Test Camera Model]: The livestream has recovered after 1 s." ]], "the recovery of the reclaimed episode is said at warn");
+        [[ "info", "Porch Camera [Test Camera Model]: The livestream has recovered after 1 s." ]], "the recovery of the reclaimed episode is said at info");
     } finally {
 
       await stop();
     }
   });
+});
+
+/* How the root tells each camera's livestream episode. unifi-protect publishes each stream's recovery on process-global channels, and the root's livestream narration
+ * tells a camera interrupted alone under the camera's own name once its gathering window closes, and cameras interrupted together once under the controller, each
+ * camera's line at debug. Every row publishes on the real channels, drives the windows on the root's own clock, and reads the root's own log.
+ */
+describe("the controller root's livestream narration", () => {
+
+  const INTERRUPTED = "The livestream was interrupted and is recovering.";
+
+  // The prefix each camera's lines carry, and the publishes a row drives a camera's single stream through.
+  const prefix = (camera: ProtectCameraConfig): string => (camera.name ?? "") + " [Test Camera Model]: ";
+  const interrupt = (camera: ProtectCameraConfig): void => protectChannels.livestreamRecoveryStarted.publish({ attempts: 0, cameraId: camera.id,
+    key: camera.id + ".high", sinceLastSegmentMs: 0 });
+  const recover = (camera: ProtectCameraConfig, downtimeMs = 1000): void => protectChannels.livestreamRecoveryRecovered.publish({ cameraId: camera.id, downtimeMs,
+    key: camera.id + ".high" });
+
+  test("a camera interrupted alone is told at warn once its window closes, and its later recovery at info", async () => {
+
+    const { clock, logEntries, stop } = await logIn({ cameras: [PORCH] });
+
+    try {
+
+      const mark = logEntries.length;
+
+      interrupt(PORCH);
+
+      assert.deepEqual(said(logEntries, mark), [], "nothing is said while the window gathers");
+
+      clock.advance(PROTECT_LIVESTREAM_GROUP_WINDOW_MS);
+
+      assert.deepEqual(said(logEntries, mark), [[ "warn", prefix(PORCH) + INTERRUPTED ]], "the lone camera warns once its window closes");
+
+      recover(PORCH, 4000);
+
+      assert.deepEqual(said(logEntries, mark).slice(1), [[ "info", prefix(PORCH) + "The livestream has recovered after 4 s." ]], "and its recovery is told at info");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  test("a camera that recovers inside its window is told interrupted at warn and recovered at info, in that order, as the window closes", async () => {
+
+    const { clock, logEntries, stop } = await logIn({ cameras: [PORCH] });
+
+    try {
+
+      const mark = logEntries.length;
+
+      interrupt(PORCH);
+      recover(PORCH);
+
+      assert.deepEqual(said(logEntries, mark), [], "a recovery inside the window waits for it");
+
+      clock.advance(PROTECT_LIVESTREAM_GROUP_WINDOW_MS);
+
+      assert.deepEqual(said(logEntries, mark), [ [ "warn", prefix(PORCH) + INTERRUPTED ], [ "info", prefix(PORCH) + "The livestream has recovered after 1 s." ] ],
+        "the interruption, then the recovery");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  test("cameras interrupted together are told once by the controller, and a camera still down when the straggler wait ends is named at warn", async () => {
+
+    const { clock, logEntries, stop } = await logIn({ cameras: [ PORCH, GARAGE, YARD ] });
+
+    try {
+
+      const mark = logEntries.length;
+
+      for(const camera of [ PORCH, GARAGE, YARD ]) {
+
+        interrupt(camera);
+      }
+
+      clock.advance(PROTECT_LIVESTREAM_GROUP_WINDOW_MS);
+
+      assert.deepEqual(said(logEntries, mark), [[ "warn", CONTROLLER_PREFIX + "Livestreams on 3 cameras were interrupted at once and are recovering." ]],
+        "the controller tells the group once, and no camera's own line reaches above debug");
+
+      recover(PORCH);
+      recover(GARAGE);
+
+      assert.deepEqual(said(logEntries, mark).slice(1), [], "a grouped camera's recovery is told at debug");
+
+      clock.advance(PROTECT_LIVESTREAM_GROUP_STRAGGLER_MS);
+
+      const straggled = [ [ "info", CONTROLLER_PREFIX + "Livestreams have recovered on 2 cameras." ], [ "warn", prefix(YARD) + INTERRUPTED ] ];
+
+      assert.deepEqual(said(logEntries, mark).slice(1), straggled, "the group's recovery counts the recovered cameras, and the camera still down is named");
+
+      recover(YARD, 15000);
+
+      assert.deepEqual(said(logEntries, mark).slice(3), [[ "info", prefix(YARD) + "The livestream has recovered after 15 s." ]], "its own recovery follows at info");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  test("a group of which one camera recovers by the end of the straggler wait tells its recovery on 1 camera", async () => {
+
+    const { clock, logEntries, stop } = await logIn({ cameras: [ PORCH, GARAGE ] });
+
+    try {
+
+      const mark = logEntries.length;
+
+      interrupt(PORCH);
+      interrupt(GARAGE);
+      clock.advance(PROTECT_LIVESTREAM_GROUP_WINDOW_MS);
+      recover(PORCH);
+      clock.advance(PROTECT_LIVESTREAM_GROUP_STRAGGLER_MS);
+
+      const told = [ [ "warn", CONTROLLER_PREFIX + "Livestreams on 2 cameras were interrupted at once and are recovering." ],
+        [ "info", CONTROLLER_PREFIX + "Livestreams have recovered on 1 camera." ], [ "warn", prefix(GARAGE) + INTERRUPTED ] ];
+
+      assert.deepEqual(said(logEntries, mark), told, "the group's recovery names its one recovered camera in the singular");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  test("an organic reboot keeps the group's recovery, its straggler wait and the controller's HKSV pause and resume", async () => {
+
+    const { clock, connection, logEntries, root, stop } = await logIn({ cameras: [ PORCH, GARAGE, YARD ] });
+
+    try {
+
+      await settle();
+      recordOn(root, PORCH);
+
+      const mark = logEntries.length;
+
+      for(const camera of [ PORCH, GARAGE, YARD ]) {
+
+        interrupt(camera);
+      }
+
+      connection.isLost = true;
+      connection.emit("controllerLost");
+      clock.advance(PROTECT_LIVESTREAM_GROUP_WINDOW_MS);
+      connection.emit("controllerRebooted");
+      recover(PORCH);
+      recover(GARAGE);
+      connection.isLost = false;
+      connection.emit("controllerRecovered");
+      clock.advance(PROTECT_LIVESTREAM_GROUP_STRAGGLER_MS);
+
+      const told = [ [ "warn", CONTROLLER_PREFIX + FOOTAGE_PAUSED ],
+        [ "warn", CONTROLLER_PREFIX + "Livestreams on 3 cameras were interrupted at once and are recovering." ], [ "info", CONTROLLER_PREFIX + FOOTAGE_RESUMED ],
+        [ "info", CONTROLLER_PREFIX + "Livestreams have recovered on 2 cameras." ], [ "warn", prefix(YARD) + INTERRUPTED ] ];
+
+      assert.deepEqual(said(logEntries, mark), told,
+        "the pause at the loss, the group, the resume at the return, the group's recovery and the straggler are each told once across the reboot");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  test("a reboot inside the window closes it at once", async () => {
+
+    const { connection, logEntries, stop } = await logIn({ cameras: [ PORCH, GARAGE ] });
+
+    try {
+
+      const mark = logEntries.length;
+
+      interrupt(PORCH);
+      interrupt(GARAGE);
+      connection.emit("controllerRebooted");
+
+      assert.deepEqual(said(logEntries, mark), [[ "warn", CONTROLLER_PREFIX + "Livestreams on 2 cameras were interrupted at once and are recovering." ]],
+        "the reboot closes the window without waiting on it");
+
+      recover(PORCH);
+      recover(GARAGE);
+
+      assert.deepEqual(said(logEntries, mark).slice(1), [[ "info", CONTROLLER_PREFIX + "Livestreams have recovered on 2 cameras." ]], "and the group recovers once");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  test("a shutdown inside the window says nothing and leaves no timer behind", () => {
+
+    const clock = new TestClock(TEST_CLOCK_EPOCH);
+    const controller = new AbortController();
+    const cameraLog = capturingLog();
+    const log = capturingLog();
+    const narrator = new LivestreamNarrator({ cameraLog: (cameraId: string): Nullable<typeof cameraLog> => (cameraId === PORCH.id) ? cameraLog : null, clock,
+      isDisruptionExpected: (): boolean => false, log, signal: controller.signal });
+
+    narrator.wire();
+
+    try {
+
+      interrupt(PORCH);
+
+      assert.equal(clock.pending, 1, "the window is armed");
+
+      controller.abort();
+
+      assert.equal(clock.pending, 0, "the shutdown drains it");
+
+      clock.advance(PROTECT_LIVESTREAM_GROUP_WINDOW_MS);
+      recover(PORCH);
+
+      assert.deepEqual([ ...log.entries, ...cameraLog.entries ], [], "and nothing is said, the channels detached with it");
+    } finally {
+
+      controller.abort();
+    }
+  });
+});
+
+/* The HKSV pause the controller tells for every camera when its connection is lost, and its resume when the connection returns. Only the controller sees every camera,
+ * so it tells the pause once, where any camera has recording on, at warn, or quietly where the loss is one it expects, and its resume at info, or quietly with it.
+ * Each row moves the connection double's loss lever and emits the library's announcement, and reads the root's own log.
+ */
+describe("the controller root's HKSV pause across a lost connection", () => {
+
+  test("a lost connection tells the pause once at warn where a camera records, a change of the loss's class adds nothing, and the return is told at info",
+    async () => {
+
+      const { connection, logEntries, root, stop } = await logIn({ cameras: [ PORCH, GARAGE ] });
+
+      try {
+
+        await settle();
+        recordOn(root, GARAGE);
+
+        const mark = logEntries.length;
+
+        connection.isLost = true;
+        connection.emit("controllerLost");
+        connection.emit("controllerLost");
+
+        assert.deepEqual(said(logEntries, mark), [[ "warn", CONTROLLER_PREFIX + FOOTAGE_PAUSED ]], "the pause is told once for every camera");
+
+        connection.isLost = false;
+        connection.emit("controllerRecovered");
+
+        assert.deepEqual(said(logEntries, mark).slice(1), [[ "info", CONTROLLER_PREFIX + FOOTAGE_RESUMED ]], "and its return at info");
+
+        connection.emit("controllerRecovered");
+
+        assert.equal(said(logEntries, mark).length, 2, "a second return tells nothing more");
+      } finally {
+
+        await stop();
+      }
+    });
+
+  test("a lost connection with no camera recording tells neither the pause nor its return", async () => {
+
+    const { connection, logEntries, stop } = await logIn({ cameras: [PORCH] });
+
+    try {
+
+      const mark = logEntries.length;
+
+      connection.isLost = true;
+      connection.emit("controllerLost");
+      connection.isLost = false;
+      connection.emit("controllerRecovered");
+
+      assert.deepEqual(said(logEntries, mark), [], "nothing records, so nothing is paused");
+    } finally {
+
+      await stop();
+    }
+  });
+
+  /* The root's debug lines reach the log only with debug logging on, through the gate's warn channel. The loss runs with debug logging off, where nothing reaches the
+   * log, which places neither the pause nor its return at info or above, and with it on, where each arrives once, which proves each was told at debug rather than not
+   * told at all.
+   */
+  for(const debug of [ false, true ]) {
+
+    const logging = debug ? "on" : "off";
+
+    test("a loss inside an observed reboot's settling tail tells its pause and return below warn and info, latched, with debug logging " + logging, async () => {
+
+      const { clock, connection, logEntries, root, stop } = await logIn(debug ? { cameras: [PORCH], userOptions: ["Enable.Log.Debug"] } : { cameras: [PORCH] });
+
+      try {
+
+        await settle();
+        recordOn(root, PORCH);
+        connection.emit("controllerRebooted");
+
+        const mark = logEntries.length;
+
+        connection.isLost = true;
+        connection.emit("controllerLost");
+        clock.advance(PROTECT_NVR_REBOOT_RECENCY_MS);
+        connection.isLost = false;
+        connection.emit("controllerRecovered");
+
+        if(debug) {
+
+          const gated = [ [ "warn", CONTROLLER_PREFIX + FOOTAGE_PAUSED ], [ "warn", CONTROLLER_PREFIX + FOOTAGE_RESUMED ] ];
+
+          assert.deepEqual(said(logEntries, mark).filter(([ , line ]) => line?.startsWith(CONTROLLER_PREFIX + "HKSV: ")), gated,
+            "with debug logging on, the pause and its return each arrive once through the gate");
+        } else {
+
+          assert.deepEqual(said(logEntries, mark), [], "the expected loss's pause and its return, after the tail has passed, each stay at debug");
+        }
+      } finally {
+
+        await stop();
+      }
+    });
+  }
 });
 
 /* What the root says when a livestream cannot be read directly from the controller and is read through UniFi OS instead. unifi-protect publishes each fallback on a
@@ -3435,10 +3909,6 @@ describe("the controller root's livestream route fallback narration", () => {
     "UniFi OS until they next reconnect.";
   const UNREACHABLE = PREFIX + "Unable to reach the Protect controller's livestream port (TCP 7446). Reading livestreams through UniFi OS instead. Check that " +
     "Homebridge can reach that port on the controller.";
-
-  // Every line logged above debug since the mark, each with its level.
-  const said = (logEntries: readonly TestLogEntry[], mark: number): string[][] => logEntries.slice(mark).filter((entry) => entry.level !== "debug").
-    map((entry) => [ entry.level, formatLogEntry(entry) ]);
 
   test("a direct route that cannot be reached is said once by the controller, naming the port, however many streams fall back", async () => {
 
@@ -3498,7 +3968,7 @@ describe("the controller root's livestream route fallback narration", () => {
 
   test("a fallback while a stream is recovering is held, and said once that stream has recovered", async () => {
 
-    const { logEntries, stop } = await logIn({ cameras: [PORCH] });
+    const { clock, logEntries, stop } = await logIn({ cameras: [PORCH] });
     const key = PORCH.id + ".high";
 
     try {
@@ -3512,9 +3982,12 @@ describe("the controller root's livestream route fallback narration", () => {
       assert.deepEqual(said(logEntries, recovering), [], "a stream that has not come back yet is on no route to report");
 
       protectChannels.livestreamRecoveryRecovered.publish({ cameraId: PORCH.id, downtimeMs: 1000, key });
+      clock.advance(PROTECT_LIVESTREAM_GROUP_WINDOW_MS);
 
-      assert.deepEqual(said(logEntries, recovering), [ [ "warn", "Porch Camera [Test Camera Model]: The livestream has recovered after 1 s." ],
-        [ "warn", UNREACHABLE ] ], "the recovery is said, then the route the stream came back on");
+      const told = [ [ "warn", "Porch Camera [Test Camera Model]: The livestream was interrupted and is recovering." ],
+        [ "info", "Porch Camera [Test Camera Model]: The livestream has recovered after 1 s." ], [ "warn", UNREACHABLE ] ];
+
+      assert.deepEqual(said(logEntries, recovering), told, "the lone camera's interruption and recovery are said as its window closes, then the route it came back on");
     } finally {
 
       await stop();

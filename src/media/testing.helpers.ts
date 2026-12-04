@@ -77,9 +77,9 @@ export class TestCameraHost implements ProtectCameraHost {
   public hasRtspStream = true;
 
   // A complete neutral ProtectCameraHints literal - every boolean false, every number 0, every string empty, no custom name, the nested cropOptions zeroed, and the
-  // tier selection the catalog's defaults make, every quality available, none kept running and High recorded - so a delegate reads a fully populated hint bag with no
-  // behavior turned on and a camera on the multi-tier camera stack offers every channel (crop false is required for the two-sided snapshot test, which must NOT enter
-  // the crop pass).
+  // tier selection the catalog's defaults make, every quality available and the timeshift option off, which keeps nothing running and records on demand. A delegate
+  // reads a fully populated hint bag with no behavior turned on, and a camera on the multi-tier camera stack offers every channel (crop false is required for the
+  // two-sided snapshot test, which must NOT enter the crop pass).
   public hints: ProtectCameraHints = {
 
     crop: false,
@@ -105,7 +105,7 @@ export class TestCameraHost implements ProtectCameraHost {
     smartOccupancy: [],
     standalone: false,
     substrateDefault: "",
-    tierSelection: { alwaysOn: [], available: [ "HIGH", "MEDIUM", "LOW" ], recorded: "HIGH" },
+    tierSelection: { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: null },
     transcode: false,
     transcodeBitrate: 0,
     transcodeHighLatency: false,
@@ -166,8 +166,8 @@ export class TestCameraHost implements ProtectCameraHost {
     return this.isAdopted && this.isOnline;
   }
 
-  // The settable channel selectors; default null (no profile resolved), so the snapshot RTSP source - which would call selectChannel - never proceeds past its own
-  // !stream guard anyway, keeping the two-sided test on the controller path.
+  // The settable channel selectors; default null (no profile resolved), so a delegate asking for a direct-RTSP channel, or for the channel the buffer starts on while
+  // no buffer runs, finds none.
   public selectChannel: (width: number, height: number, options: SelectChannelOptions) => Nullable<ChannelProfile> = () => null;
   public selectSubstrateChannel: () => Nullable<ChannelProfile> = () => null;
   public readonly setStatusLedCalls: boolean[] = [];
@@ -179,8 +179,8 @@ export class TestCameraHost implements ProtectCameraHost {
   public snapshotResult: Buffer = Buffer.from("test-snapshot");
   public readonly snapshotFromControllerCalls: SnapshotOptions[] = [];
 
-  // The streaming delegate handle the snapshot/recording/timeshift consumers read; default undefined so the snapshot timeshift/RTSP sources early-return on their
-  // !stream guards and the pipeline falls through to the controller source.
+  // The streaming delegate handle the snapshot/recording/timeshift consumers read; default undefined so the snapshot keyframe and livestream sources early-return on
+  // their !stream guards and the pipeline falls through to the controller source.
   public stream: StreamingDelegate | undefined = undefined;
 
   // The factory the talkback interface connects through: unifi-protect's TestTalkbackFactory, which connects a real TalkbackSession over a fake socket and records each
@@ -238,7 +238,8 @@ export class TestCameraHost implements ProtectCameraHost {
   // The recordable livestream interface. It records its arguments and hands back a LivestreamSubscription double whose profile is selected by this host's
   // livestreamMediaSegments knob: the default 0 yields the inert double (empty iterator, no-op dispose, "closed" state) the construction suites stay on, while a
   // positive count yields the established segment-yielding double (one init then that many keyframe-bearing media segments, then a parked iterator) the transmit net
-  // fills its timeshift buffer from.
+  // fills its timeshift buffer from. The caller's signal disposes the subscription it hands out, as the pool binds each subscription to its signal, so a row reads
+  // the release an abort drives.
   public livestream(channelProfile: ChannelProfile, opts?: LivestreamHostOptions): LivestreamSubscription {
 
     this.livestreamCalls.push({ channelProfile, opts });
@@ -246,7 +247,14 @@ export class TestCameraHost implements ProtectCameraHost {
     // Hand out the next test-provided subscription from the queue, if any; otherwise fall back to the livestreamMediaSegments-selected parking / inert double. The queue
     // path is how a standalone timeshift test drives the SUT with a controllable double (and supplies two distinct doubles for the restart / id-identity targets); the
     // fallback preserves the unchanged behavior the construction and recording-transmit suites depend on (they never set the queue).
-    return this.livestreamSubscriptions.shift() ?? makeLivestreamSubscriptionDouble({ mediaSegments: this.livestreamMediaSegments });
+    const subscription = this.livestreamSubscriptions.shift() ?? makeLivestreamSubscriptionDouble({ mediaSegments: this.livestreamMediaSegments });
+
+    if(opts?.signal) {
+
+      onAbort(opts.signal, () => void subscription[Symbol.asyncDispose]());
+    }
+
+    return subscription;
   }
 
   // The recordable reboot interface; records the call, then rejects with rebootError when one is set (the self-heal reboot-failure path) or resolves otherwise.
@@ -476,7 +484,7 @@ let controllableLivestreamCounter = 0;
  *                            plus one settle() drain all of them in a single macrotask, so an intermediate-state test must settle() after EACH push.
  * @property reassessCalls  - The number of times the timeshift called reassess() (its transmit-start recovery escalation).
  * @property releaseEstablishment - Resolve a deferred whenEstablished() to true, committing a start that was held in flight; the release handle for the
- *                                  deferEstablishment gate.
+ *                                  deferEstablishment gate. A dispose before the release settles it false instead, as the pool's does.
  * @property throwError     - Enqueue an iterator error. Processed after queued segments, then thrown into the for-await so the timeshift classifies it (and self-heals).
  */
 export interface ControllableLivestreamDouble extends LivestreamSubscription {
@@ -502,7 +510,8 @@ export interface ControllableLivestreamDouble extends LivestreamSubscription {
  * consumeSegments for-await stays open, its finally does not run, the subscription stays committed, and timeshift.isStarted reports true. end()/throwError()/dispose are
  * the iterator-termination drivers that feed that finally: each enqueues its terminal item AFTER any queued segments (drain-then-close, so queued media is not
  * dropped) and wakes the iterator. whenEstablished resolves immediately (default true) so start() commits the subscription before the test pushes media; setting
- * deferEstablishment instead holds whenEstablished open until releaseEstablishment() resolves it true, so a start can be held in flight across a racing shutdown().
+ * deferEstablishment instead holds whenEstablished open until releaseEstablishment() resolves it true, so a start can be held in flight across a racing shutdown(),
+ * or until a dispose settles it false, as the pool settles a subscription's pending establishment the moment the subscription ends.
  *
  * The terminal transition is one-shot and safe to repeat: once the generator has returned (end/dispose) or thrown (error), the double is terminated and
  * push/end/throwError and a second dispose are NO-OPS, and the parking resolver is resolved at most once (guarded so no double-resolve). asyncDispose records disposed =
@@ -581,6 +590,12 @@ export function makeControllableLivestreamDouble(options: { deferEstablishment?:
 
       if(options.deferEstablishment) {
 
+        // A disposed double has ended, so its establishment has already settled false.
+        if(disposed) {
+
+          return false;
+        }
+
         return new Promise<boolean>((resolve) => { establishmentResolver = resolve; });
       }
 
@@ -639,9 +654,13 @@ export function makeControllableLivestreamDouble(options: { deferEstablishment?:
     },
     [Symbol.asyncDispose]: async (): Promise<void> => {
 
-      // Record the dispose and, if the double has not already terminated, signal a graceful end so the parked iterator completes its finally. Safe to repeat: a second
-      // dispose after termination no-ops via the enqueue terminated-guard.
+      // Record the dispose, settle a pending establishment false, and, if the double has not already terminated, signal a graceful end so the parked iterator
+      // completes its finally. Safe to repeat: a second dispose finds no pending establishment and no-ops via the enqueue terminated-guard.
+      const settleEstablishment = establishmentResolver;
+
       disposed = true;
+      establishmentResolver = null;
+      settleEstablishment?.(false);
       enqueue({ kind: "end" });
     }
   };

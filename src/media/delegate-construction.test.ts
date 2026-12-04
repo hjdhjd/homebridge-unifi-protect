@@ -328,7 +328,7 @@ describe("media-delegate construction against the ProtectCameraHost stub", () =>
 
       assert.deepEqual(supervisor.buffer.audioFormat, stream, "the vacuity guard: the delegate's supervisor runs its buffer on the arranged stream");
 
-      const hints = logCount(logEntries, "info", "restart HBUP to let HomeKit learn the new format");
+      const hints = logCount(logEntries, "info", "Transcoding the audio to match until HBUP restarts.");
 
       supervisor.shutdown();
       delegate.shutdown();

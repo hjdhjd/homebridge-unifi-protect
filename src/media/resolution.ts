@@ -32,8 +32,8 @@ import { exhaustiveGuard } from "../types.ts";
 import { formatUrlHost } from "homebridge-plugin-utils";
 
 // One RTSP entry: a camera channel mapped to a HomeKit resolution, with the friendly display name and the FFmpeg `-i` input URL the media path consumes. The full
-// shape carries the whole transport contract - the URL flows to live streaming, RTSP snapshots, and the livestream RTSP fallback, and splitting it would break each
-// of those consumers - so the entry stays whole rather than split into a transport-free profile.
+// shape carries the whole transport contract - the URL flows to direct-RTSP live streaming and the RTSP-debug buffer feed, and splitting it would break each of
+// those consumers - so the entry stays whole rather than split into a transport-free profile.
 export interface ChannelProfile {
 
   channel: ProtectCameraChannelConfig;

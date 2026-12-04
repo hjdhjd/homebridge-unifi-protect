@@ -70,6 +70,15 @@ export const PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS = 0;
 // stall detection past that window.
 export const PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS = 2000;
 
+// How long, in milliseconds, a camera's unexpected livestream interruption waits for others to land beside it before it is told. Interruptions that land together are
+// one event across the controller, told once by the controller with each camera's line at debug, and a camera interrupted alone is told under its own name this
+// much later than it happened.
+export const PROTECT_LIVESTREAM_GROUP_WINDOW_MS = 2000;
+
+// How long, in milliseconds, a group of cameras interrupted together waits after its first camera recovers before telling the group's recovery. A camera still down
+// then is told under its own name, since its outage has outlasted the group's.
+export const PROTECT_LIVESTREAM_GROUP_STRAGGLER_MS = 10000;
+
 // How long a live view waits for its livestream to deliver video, in milliseconds, measured from HomeKit's start request. HAP answers a start request we have not
 // answered within nine seconds with a timeout of its own, so we give up a second ahead of it and answer HomeKit with an error ourselves...the margin covers the
 // teardown and the answer on a slow host, while the window leaves generous room for a slow network or a busy controller. A healthy livestream delivers its first video
@@ -104,17 +113,21 @@ export const PROTECT_TIMESHIFT_BUFFER_MAXDURATION = PROTECT_LIVESTREAM_API_IDR_I
 // from it would be frozen: a snapshot takes another source instead. It is twice the livestream API's I-frame interval, the same span the standing buffer keeps.
 export const PROTECT_KEYFRAME_STALE_AGE = PROTECT_LIVESTREAM_API_IDR_INTERVAL * 1000 * 2;
 
-// How far back, in milliseconds, a recording reaches before HomeKit asks for it on a camera whose recordings HAP-NodeJS builds from its own camera buffer, which is
-// HAP-NodeJS's own default for that buffer.
+// How far back, in milliseconds, a recording reaches before HomeKit asks for it on a tier HAP-NodeJS keeps in its own camera buffer rather than recording on demand,
+// which is HAP-NodeJS's own default for that buffer.
 export const PROTECT_HKSV_PREBUFFER = 5000;
+
+// How long, in milliseconds, a demand of a tier on HAP-NodeJS's multi-tier camera stack must run without a refusal of its stream before a refusal it then draws
+// warns again, which holds a tier's refused-stream warnings at least this far apart. It is HAP-NodeJS's longest wait between asks of a tier it holds.
+export const PROTECT_TIER_REFUSAL_RESET_MS = 30000;
 
 // The channel-selection target for a pixel-constrained hardware encoder (such as a Raspberry Pi): the substrate channel policy picks the highest-quality channel at or
 // below this by pixel count on such a host. Deliberately not named with "RESOLUTION" - in this file that word denotes the buffer's time-granularity, not a pixel
 // dimension.
 export const PROTECT_TIMESHIFT_CONSTRAINED_HOST_TARGET = { height: 1080, width: 1920 };
 
-// The richest source we ever ask a camera for when we are hunting a maximum-quality channel rather than one matched to a requested size. Shared by the transcode
-// dimension bias (a hardware encoder performs better fed a high-bitrate source) and the high-resolution snapshot path, so both hunt against the same ceiling.
+// The richest source we ever ask a camera for when we are hunting a maximum-quality channel rather than one matched to a requested size. The transcode dimension
+// bias reads it, since a hardware encoder performs better fed a high-bitrate source.
 export const PROTECT_MAX_SOURCE_HEIGHT = 2160;
 export const PROTECT_MAX_SOURCE_WIDTH = 3840;
 
@@ -185,3 +198,7 @@ export const PROTECT_TRANSCODE_HIGH_LATENCY_BITRATE = 1000;
 // The marker for an encode running on the host's hardware encoder, the lightning bolt in its emoji presentation. It follows the HKSV acknowledgment's label and opens
 // the streaming request line when their encode runs on that encoder.
 export const HARDWARE_TRANSCODE_MARKER = "\u{26A1}\u{FE0F}";
+
+// The marker for a camera whose HomeKit Secure Video channel feeds a timeshift buffer, the film frames in their emoji presentation. It follows the HKSV
+// acknowledgment's label on such a camera, in the place the hardware marker takes on a camera streaming through FFmpeg.
+export const TIMESHIFT_MARKER = "\u{1F39E}\u{FE0F}";

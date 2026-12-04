@@ -94,11 +94,11 @@ const mqtt = mqttFeatureOptions({ defaultTopic: PROTECT_MQTT_TOPIC, scopes: ["co
 // The canonical spelling of a Protect stream-quality tier, which is the form the streaming layer matches a channel profile's name against.
 export type StreamQualityTier = "HIGH" | "LOW" | "MEDIUM";
 
-/* The stream-quality tiers every stream-quality option names: the channel direct RTSP livestreaming and the timeshift buffer each use, the quality a camera streaming
- * natively records from, and the qualities it offers and keeps running. Each row pairs the canonical form the streaming layer steers on, which a channel answers to by
- * its name, with the text the picker offers and the configuration stores, which makes the two spellings one table rather than two hand-authored lists that could
- * drift apart. The rows read in descending quality order, which is the order the pickers render, the order a list of qualities is read in, and the order a pin
- * resolves through when more than one tier is named at once...the best quality named is the one that wins.
+/* The stream-quality tiers every stream-quality option names: the channel direct RTSP livestreaming and the timeshift buffer each use, and the qualities a camera
+ * streaming natively offers and keeps running. Each row pairs the canonical form the streaming layer steers on, which a channel answers to by its name, with the text
+ * the picker offers and the configuration stores, which makes the two spellings one table rather than two hand-authored lists that could drift apart. The rows read in
+ * descending quality order, which is the order the pickers render, the order a list of qualities is read in, and the order a pin resolves through when more than one
+ * tier is named at once...the best quality named is the one that wins.
  */
 export const STREAM_QUALITY_TIERS: readonly { readonly choice: string; readonly tier: StreamQualityTier }[] = [
 
@@ -109,7 +109,7 @@ export const STREAM_QUALITY_TIERS: readonly { readonly choice: string; readonly 
 
 // The picker list every stream-quality option offers, derived from the tier table above so a value the user stores and the tier the runtime steers on cannot be
 // spelled apart.
-const streamQualityChoices: readonly FeatureOptionChoice[] = STREAM_QUALITY_TIERS.map((entry) => ({ label: entry.choice, value: entry.choice }));
+export const streamQualityChoices: readonly FeatureOptionChoice[] = STREAM_QUALITY_TIERS.map((entry) => ({ label: entry.choice, value: entry.choice }));
 
 /* Every smart detection type Protect reports, paired with the display name a person reads it as and with the option name its own per-type feature option carried
  * before the detection selections became pickers. The value is the string the controller sends on the wire and the string a selection stores; the name is the
@@ -196,7 +196,7 @@ export const featureOptionCategories: FeatureCategoryEntry<ProtectCategoryMeta>[
   { description: "Security System", meta: { modelKey: ["nvr"] }, name: "SecuritySystem" },
   { description: "Sensor", meta: { modelKey: ["sensor"] }, name: "Sensor" },
   { description: "UniFi Access", meta: { modelKey: ["camera"] }, name: "UniFi.Access" },
-  { description: "Video & Streaming", meta: { modelKey: ["camera"] }, name: "Video" },
+  { description: "Video & Streaming", meta: { modelKey: ["camera"] }, name: "Video", tables: [{ columns: [ { label: "Available", option: "Stream.Available" }, { label: "Timeshift", option: "Stream.Timeshift" } ], description: "Choose the channels HomeKit can use, and which of them to timeshift. Timeshifting is off by default. HBUP responds very quickly on demand, and each channel you timeshift adds load on your Protect controller.", rowLabel: "Channel" }] },
   { description: "HomeKit Secure Video", meta: { featureByModel: { camera: ["hasMotionDetection"] }, modelKey: ["camera"] }, name: "Video.HKSV" },
   { description: "Timeshift Buffer", meta: { modelKey: ["camera"] }, name: "Video.Timeshift" }
 ];
@@ -317,9 +317,9 @@ export const featureOptions: Record<string, FeatureOptionEntry<ProtectOptionMeta
   // Video options.
   "Video": [
 
-    { default: true, description: "Stream and record this camera in HomeKit natively, sending the camera's own HEVC video with no transcoding through FFmpeg. This requires the camera to use the HEVC codec in UniFi Protect and Homebridge 2.6.0-beta.1 or later. A camera with video cropping enabled cannot use native streaming.", meta: { hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, name: "Stream.Native" },
-    { choices: streamQualityChoices, default: true, defaultValue: ALL_CHOICES, description: "When streaming natively, make the selected stream qualities available in HomeKit. Every quality is available by default; select specific qualities to offer only those. The quality that HomeKit Secure Video records from is always available.", group: "Stream.Native", meta: { cameraPath: "native", hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, multiple: true, name: "Stream.Available" },
-    { choices: streamQualityChoices, default: false, defaultValue: ALL_CHOICES, description: "When streaming natively, keep the selected stream qualities running even when nobody is watching, which lets a live view of them start at once. Every quality is selected when this option is enabled; select specific qualities to keep only those running. The quality that HomeKit Secure Video records from is kept running as well. Most users do not need this option...live views should already start instantly or near-instantly.", group: "Stream.Native", meta: { cameraPath: "native", hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, multiple: true, name: "Stream.AlwaysOn" },
+    { default: true, description: "Stream and record this camera natively in HomeKit, with no transcoding. Requires HEVC, Homebridge 2.6.0-beta.1 or later, and cropping disabled.", meta: { hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, name: "Stream.Native" },
+    { choices: streamQualityChoices, default: true, defaultValue: ALL_CHOICES, description: "Stream and record the selected channels in HomeKit.", group: "Stream.Native", includes: "Stream.Timeshift", meta: { cameraPath: "native", hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, multiple: true, name: "Stream.Available" },
+    { choices: streamQualityChoices, default: false, defaultValue: ALL_CHOICES, description: "Keep the selected channels streaming all the time, for footage from before an event and faster live views.", group: "Stream.Native", meta: { cameraPath: "native", hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, multiple: true, name: "Stream.Timeshift" },
     { default: false, defaultValue: "", description: "Path to the FFmpeg executable HBUP uses for streaming and recording. Default: the bundled FFmpeg build for your platform, or the first FFmpeg found in your path.", inputSize: 40, name: "FFmpeg.Path", scopes: ["global"] },
     { default: true, description: "Use hardware-accelerated transcoding when available (Apple Macs, Intel Quick Sync Video-enabled CPUs, Raspberry Pi 4).", name: "Transcode.Hardware" },
     { default: true, description: "When streaming to low-latency clients (e.g. at home), transcode livestreams, instead of transmuxing them.", meta: { cameraPath: "legacy" }, name: "Transcode" },
@@ -339,8 +339,7 @@ export const featureOptions: Record<string, FeatureOptionEntry<ProtectOptionMeta
   "Video.HKSV": [
 
     { default: false, description: "Use the camera status indicator light to show when an HKSV event is being recorded.", name: "StatusLedIndicator" },
-    { default: false, description: "Add a switch accessory to enable or disable HKSV event recording.", name: "Recording.Switch" },
-    { choices: streamQualityChoices, default: true, defaultValue: "High", description: "When streaming natively, record HomeKit Secure Video events from the selected stream quality. Choose exactly one of High, Medium, or Low. A camera without the selected quality records from its highest quality, which is also what it records from when this option is disabled.", meta: { cameraPath: "native", videoCodec: ["h265"] }, name: "Recording.Quality" }
+    { default: false, description: "Add a switch accessory to enable or disable HKSV event recording.", name: "Recording.Switch" }
   ],
 
   // Timeshift buffer options.

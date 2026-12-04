@@ -197,9 +197,9 @@ These option(s) apply to: Protect cameras.
 
 | Option                                                                                           | Description
 |--------------------------------------------------------------------------------------------------|-------------------------------------------------------------
-| <A NAME="Video.Stream.Native"></A>`Video.Stream.Native`                                          | Stream and record this camera in HomeKit natively, sending the camera's own HEVC video with no transcoding through FFmpeg. This requires the camera to use the HEVC codec in UniFi Protect and Homebridge 2.6.0-beta.1 or later. A camera with video cropping enabled cannot use native streaming. **(default: enabled)**. <BR>*Supported on Protect cameras that have a motion sensor.*
-| <A NAME="Video.Stream.Available"></A>`Video.Stream.Available=<value>`                            | When streaming natively, make the selected stream qualities available in HomeKit. Every quality is available by default; select specific qualities to offer only those. The quality that HomeKit Secure Video records from is always available. Choices: `High`, `Medium`, `Low`. **(default: all)**. <BR>*Supported on Protect cameras that have a motion sensor.*
-| <A NAME="Video.Stream.AlwaysOn"></A>`Video.Stream.AlwaysOn=<value>`                              | When streaming natively, keep the selected stream qualities running even when nobody is watching, which lets a live view of them start at once. Every quality is selected when this option is enabled; select specific qualities to keep only those running. The quality that HomeKit Secure Video records from is kept running as well. Most users do not need this option...live views should already start instantly or near-instantly. Choices: `High`, `Medium`, `Low`. **(default: disabled, all when enabled)**. <BR>*Supported on Protect cameras that have a motion sensor.*
+| <A NAME="Video.Stream.Native"></A>`Video.Stream.Native`                                          | Stream and record this camera natively in HomeKit, with no transcoding. Requires HEVC, Homebridge 2.6.0-beta.1 or later, and cropping disabled. **(default: enabled)**. <BR>*Supported on Protect cameras that have a motion sensor.*
+| <A NAME="Video.Stream.Available"></A>`Video.Stream.Available=<value>`                            | Stream and record the selected channels in HomeKit. Choices: `High`, `Medium`, `Low`. Always includes the selection of `Video.Stream.Timeshift`. **(default: all)**. <BR>*Supported on Protect cameras that have a motion sensor.*
+| <A NAME="Video.Stream.Timeshift"></A>`Video.Stream.Timeshift=<value>`                            | Keep the selected channels streaming all the time, for footage from before an event and faster live views. Choices: `High`, `Medium`, `Low`. **(default: disabled, all when enabled)**. <BR>*Supported on Protect cameras that have a motion sensor.*
 | <A NAME="Video.FFmpeg.Path"></A>`Video.FFmpeg.Path=<value>`                                      | Path to the FFmpeg executable HBUP uses for streaming and recording. Default: the bundled FFmpeg build for your platform, or the first FFmpeg found in your path. **(default: none)**.
 | <A NAME="Video.Transcode.Hardware"></A>`Video.Transcode.Hardware`                                | Use hardware-accelerated transcoding when available (Apple Macs, Intel Quick Sync Video-enabled CPUs, Raspberry Pi 4). **(default: enabled)**.
 | <A NAME="Video.Transcode"></A>`Video.Transcode`                                                  | When streaming to low-latency clients (e.g. at home), transcode livestreams, instead of transmuxing them. **(default: enabled)**.
@@ -218,11 +218,10 @@ These option(s) apply to: Protect cameras.
 
 These option(s) apply to: Protect cameras.
 
-| Option                                                                             | Description
-|------------------------------------------------------------------------------------|-------------------------------------------------------------
-| <A NAME="Video.HKSV.StatusLedIndicator"></A>`Video.HKSV.StatusLedIndicator`        | Use the camera status indicator light to show when an HKSV event is being recorded. **(default: disabled)**.
-| <A NAME="Video.HKSV.Recording.Switch"></A>`Video.HKSV.Recording.Switch`            | Add a switch accessory to enable or disable HKSV event recording. **(default: disabled)**.
-| <A NAME="Video.HKSV.Recording.Quality"></A>`Video.HKSV.Recording.Quality=<value>`  | When streaming natively, record HomeKit Secure Video events from the selected stream quality. Choose exactly one of High, Medium, or Low. A camera without the selected quality records from its highest quality, which is also what it records from when this option is disabled. Choices: `High`, `Medium`, `Low`. **(default: High)**.
+| Option                                                                       | Description
+|------------------------------------------------------------------------------|-------------------------------------------------------------
+| <A NAME="Video.HKSV.StatusLedIndicator"></A>`Video.HKSV.StatusLedIndicator`  | Use the camera status indicator light to show when an HKSV event is being recorded. **(default: disabled)**.
+| <A NAME="Video.HKSV.Recording.Switch"></A>`Video.HKSV.Recording.Switch`      | Add a switch accessory to enable or disable HKSV event recording. **(default: disabled)**.
 
 #### <A NAME="video.timeshift"></A>Timeshift Buffer
 

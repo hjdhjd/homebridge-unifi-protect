@@ -163,9 +163,10 @@ export class ProtectTimeshiftBuffer extends EventEmitter<TimeshiftBufferEvents> 
     // (latency-sensitive, so an in-flight recording reconnects immediately rather than easing off a stressed controller) and the idle tolerance otherwise
     // (latency-tolerant, so an idle prebuffer eases off a stressed-but-reachable controller). The closure moves only the recovery tolerance; the library's media-stall
     // detection floors at max(urgency, 2000ms) regardless, so the prebuffer stays watched at the 2-second floor either way. A genuine reconnect surfaces inline as a
-    // discontinuity-marked segment (handled in processSegment), so there is no separate disconnect handler to attach.
-    const subscription = adopted ?? this.protectCamera.livestream(channelProfile, { discardOnDispose: true, segmentLength: this._segmentLength, signal: this.signal,
-      urgency: () => this._isTransmitting ? PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS : PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS });
+    // discontinuity-marked segment (handled in processSegment), so there is no separate disconnect handler to attach. The request is marked bufferBacked, the mark
+    // the RTSP-debug option reads to feed the buffer from the camera's RTSP stream.
+    const subscription = adopted ?? this.protectCamera.livestream(channelProfile, { bufferBacked: true, discardOnDispose: true, segmentLength: this._segmentLength,
+      signal: this.signal, urgency: () => this._isTransmitting ? PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS : PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS });
 
     // Drive the segment iterator in the background. The for-await loop runs until the subscription is disposed (graceful return), terminated with a typed error
     // (ProtectLivestreamUnavailableError if the recovery policy gave up, ProtectCodecChangeError if the stream format changed, or another unexpected failure), or
@@ -262,7 +263,7 @@ export class ProtectTimeshiftBuffer extends EventEmitter<TimeshiftBufferEvents> 
 
       // Logging and self-healing are separate concerns: classify and log the iterator error for the user, then decide whether this error is the recovery
       // policy's give-up and a wedged camera should be rebooted to reset its livestream endpoint.
-      logLivestreamIterationError({ consumer: "Timeshift buffer", error, log: this.log });
+      logLivestreamIterationError({ error, log: this.log, subject: "the timeshift buffer" });
       selfHealLivestream({ error, host: this.protectCamera, log: this.log });
     } finally {
 

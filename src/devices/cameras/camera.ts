@@ -115,7 +115,7 @@ export interface ProtectCameraHints extends ProtectHints {
   // The single RTSP stream profile (LOW, MEDIUM, or HIGH) pinned to feed the timeshift buffer; unset when Protect is left to negotiate the best available profile.
   substrateDefault?: string;
 
-  // The stream qualities the camera offers, keeps running and records from on HAP-NodeJS's multi-tier camera stack, as its options select them.
+  // The stream qualities the camera offers and feeds a timeshift buffer from on HAP-NodeJS's multi-tier camera stack, as its options select them.
   tierSelection: TierSelection;
 
   // Whether the camera's video stream is transcoded rather than passed through.
@@ -266,6 +266,11 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
 
     const smartDetect = this.ufp.featureFlags.hasSmartDetect && this.hasFeature("Motion.SmartDetect");
 
+    // The timeshift list reads null where its option is off, which only the option's own test tells apart from a list emptied on purpose that selects nothing. Every
+    // timeshifted quality is available too, which the available list joins here once, in the tier table's order, for every reader of the selection.
+    const timeshift = this.hasFeature("Video.Stream.Timeshift") ? this.#readQualityList("Video.Stream.Timeshift") : null;
+    const available = [ ...this.#readQualityList("Video.Stream.Available"), ...(timeshift ?? []) ];
+
     this.hints = {
 
       ...this.hints,
@@ -284,8 +289,8 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
       probesize: 16384,
       smartDetect: smartDetect,
       smartDetectSensors: smartDetect && this.hasFeature("Motion.SmartDetect.ObjectSensors"),
-      tierSelection: { alwaysOn: this.#readQualityList("Video.Stream.AlwaysOn"), available: this.#readQualityList("Video.Stream.Available"),
-        recorded: this.resolveChannelPin("Video.HKSV.Recording.Quality") },
+
+      tierSelection: { available: STREAM_QUALITY_TIERS.filter(({ tier }) => available.includes(tier)).map(({ tier }) => tier), timeshift },
       transcode: this.hasFeature("Video.Transcode"),
       transcodeBitrate: this.getFeatureNumber("Video.Transcode.Bitrate") ?? -1,
       transcodeHighLatency: this.hasFeature("Video.Transcode.HighLatency"),
@@ -777,10 +782,12 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     const segmentLength = opts.segmentLength ?? PROTECT_SEGMENT_RESOLUTION;
 
     // The RTSP-debug path (Debug.Video.Timeshift.UseRtsp) feeds the timeshift buffer from the camera's RTSP stream through FFmpeg instead of the controller's native
-    // livestream: FFmpeg copies the camera's video untouched into fMP4 and re-encodes only the audio. It is gated on the debug feature alone - no HKSV recording
-    // precondition - so it engages from startup for the standing buffer. The audio target is the recording stand-in rather than any HKSV recording configuration
-    // HomeKit selected. It never serves a camera on the multi-tier camera stack, which dials no RTSP.
-    if(this.hasFeature("Debug.Video.Timeshift.UseRtsp") && this.stream && !this.usesTierStack) {
+    // livestream: FFmpeg copies the camera's video untouched into fMP4 and re-encodes only the audio. It serves only the requests marked bufferBacked, the ones that
+    // draw on the buffer's stream - the buffer's start and a buffer-backed live view. A snapshot's short livestream is never marked, so it always reaches the pooled
+    // livestream. It is gated on the debug feature alone - no HKSV recording precondition - so it engages from startup for the standing buffer. The audio target is
+    // the recording stand-in rather than any HKSV recording configuration HomeKit selected. It never serves a camera on the multi-tier camera stack, which dials no
+    // RTSP.
+    if(opts.bufferBacked && this.hasFeature("Debug.Video.Timeshift.UseRtsp") && this.stream && !this.usesTierStack) {
 
       // The debug feed dials the handed channel over RTSP, so a channel the controller has not enabled has nothing for FFmpeg to connect to. We say so once and fall
       // through to the native pooled path rather than failing the buffer outright, and we clear the latch on the success path so a re-broken configuration re-narrates.
@@ -1506,8 +1513,7 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     await this.ambientLight.reconcile();
   }
 
-  /* Resolve one of this camera's single-quality options, a channel pin or the quality a camera streaming natively records from: the single stream-quality tier this
-   * configuration names for it, or null when it names none.
+  /* Resolve a channel pin, one of this camera's single-quality options: the single stream-quality tier this configuration names for it, or null when it names none.
    *
    * The readings this tells apart are the ones the device base's list read tells apart, one wrapper philosophy written twice. A pin disabled at some scope pins
    * nothing. A pin enabled with no stored tier keeps the meaning a bare enable has always had and resolves the tier the catalog registers as its default, so
@@ -1596,7 +1602,8 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
      * channel the controller never enabled would be a hard live-view failure the moment the buffer blinks.
      *
      * Every camera follows this one rule, a third-party camera included: under the default configuration a buffer-mode camera needs no RTSP, so we enable none on its
-     * behalf, and its snapshots fall back from the buffer to the controller's snapshot API rather than to an RTSP stream.
+     * behalf, and its snapshots fall back from the buffer's newest keyframe to a short livestream through the livestream API and then to the controller's snapshot
+     * API, none of which needs RTSP.
      */
     const needsRtspTransport = !this.usesTimeshiftLivestream && (this.ufp.videoCodec !== "av1");
     const needsRtsp = !tierStack && (needsRtspTransport || this.hasFeature("Debug.Video.Timeshift.UseRtsp") || Boolean(this.resolveChannelPin("Video.Rtsp.Only")));
@@ -1781,8 +1788,8 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     }
 
     this.#reportedRecordingAudioStandIn = true;
-    this.log.info("Unable to read this camera's livestream audio format before publishing it to HomeKit. Recordings use %s until HBUP restarts and transcode audio " +
-      "that differs.", describeAudioFormat(RECORDING_AUDIO_STAND_IN.format));
+    this.log.info("HKSV: unable to read this camera's audio format at startup. Event footage will use %s audio, transcoded to match, until HBUP restarts.",
+      describeAudioFormat(RECORDING_AUDIO_STAND_IN.format));
   }
 
   /* The camera family's establishment HOST HOOK: everything a camera pins and narrates at the moment its streaming delegate is about to be built. Public because the
@@ -1792,31 +1799,23 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
   public onStreamingEstablish(derived: AdvertisedStreams): void {
 
     // A camera on the multi-tier camera stack sets no channel preference, since the stack asks for each tier's stream itself, and dials no RTSP. It narrates at debug,
-    // and tells at info each native streaming quality list that departs from its default, naming the channels it offers or keeps running as a result, and the
-    // channel it records from where its recording quality departs from the catalog's default, which an option turned off does as well.
+    // and tells at info the channels it offers where its offered list departs from its default, and the channels that feed a timeshift buffer wherever any does,
+    // since by default none does.
     if(this.usesTierStack) {
 
       this.narrateTierEstablish(derived);
 
-      const { alwaysOn, available, recorded } = this.hints.tierSelection;
       const offered = offeredTierChannels({ channels: derived.profiles.map((profile) => profile.channel), selection: this.hints.tierSelection });
-      const recordedChannel = offered.find((entry) => entry.recorded)?.channel;
-      const defaultQuality = this.platform.featureOptions.valueDefault("Video.HKSV.Recording.Quality");
+      const kept = offered.filter(({ keepRunning }) => keepRunning);
 
-      if(available.length < STREAM_QUALITY_TIERS.length) {
+      if(this.hints.tierSelection.available.length < STREAM_QUALITY_TIERS.length) {
 
         this.log.info("Native streaming is configured to offer only: %s.", offered.map(({ channel }) => channel.name).join(", "));
       }
 
-      if(alwaysOn.length) {
+      if(kept.length > 0) {
 
-        this.log.info("Native streaming is configured to keep running: %s.",
-          offered.filter(({ keepRunning }) => keepRunning).map(({ channel }) => channel.name).join(", "));
-      }
-
-      if(recordedChannel && (recorded !== (STREAM_QUALITY_TIERS.find(({ choice }) => choice === defaultQuality)?.tier ?? null))) {
-
-        this.log.info("HomeKit Secure Video is configured to record from: %s.", recordedChannel.name);
+        this.log.info("Native streaming is configured to timeshift: %s.", kept.map(({ channel }) => channel.name).join(", "));
       }
 
       return;
@@ -1865,21 +1864,22 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
         "It consumes more resources on both the Protect controller and the system running HBUP.");
     }
 
-    // Inform the user of their snapshot sources: the option gates the camera's own streams, its newest keyframe and its RTSP stream, ahead of the controller's snapshot
-    // API, which answers alone without it.
+    // Inform the user of their snapshot sources: the option gates the camera's own streams, its newest keyframe and a short livestream, ahead of the controller's
+    // snapshot API, which answers alone without it.
     this.announceFeature({ label: "Higher quality snapshots", option: "Video.HighResSnapshots" });
   }
 
-  // Narrate, at debug, a camera's establishment on HAP-NodeJS's multi-tier camera stack: the channels it offers as tiers and the one it records from, each by its
+  // Narrate, at debug, a camera's establishment on HAP-NodeJS's multi-tier camera stack: the channels it offers as tiers and the ones it records, each by its
   // profile's name. Protected so the package camera narrates its own establishment through the same line.
   protected narrateTierEstablish(derived: AdvertisedStreams): void {
 
     const names = new Map(derived.profiles.map((profile) => [ profile.channel.id, profile.name ]));
     const offered = offeredTierChannels({ channels: derived.profiles.map((profile) => profile.channel), selection: this.hints.tierSelection });
-    const recorded = offered.find((entry) => entry.recorded);
+    const recorded = offered.filter((entry) => entry.recorded);
 
     this.log.debug("Using HAP-NodeJS's multi-tier camera stack for this camera, streaming from %s and recording from %s [%s].",
-      offered.map(({ channel }) => names.get(channel.id)).join(", "), recorded ? names.get(recorded.channel.id) : "none", this.videoCodecName);
+      offered.map(({ channel }) => names.get(channel.id)).join(", "), (recorded.length > 0) ? recorded.map(({ channel }) => names.get(channel.id)).join(", ") : "none",
+      this.videoCodecName);
   }
 
   /* The camera family's registration HOST HOOK, called by the composed streaming capability directly after it registers this camera's CameraController. Registering a
@@ -2280,8 +2280,10 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
 
     super.noteConnectionChanged();
 
-    // A delegate on the multi-tier camera stack restates the camera's source at every connection edge, the unhealthy one among them, which it states as recovering.
+    // A delegate on the multi-tier camera stack restates the camera's source at every connection edge, the unhealthy one among them, which it states as recovering,
+    // and the standing buffer's supervisor reads whether a recording pause the controller's absence opened has become the camera's own.
     this.stream?.noteSourceChanged?.();
+    this.stream?.timeshift?.noteConnectionChanged();
 
     if(this.isReachable) {
 

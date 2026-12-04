@@ -3,10 +3,10 @@
  * snapshot.ts: UniFi Protect HomeKit snapshot class.
  */
 import type { Clock, FfmpegEnding, FfmpegEndingVerdict, FfmpegOptions, HomebridgePluginLogging, Nullable } from "homebridge-plugin-utils";
-import { PROTECT_MAX_SOURCE_HEIGHT, PROTECT_MAX_SOURCE_WIDTH } from "../settings.ts";
 import type { SnapshotRequest, SnapshotRequestCallback } from "homebridge";
-import { composeSignals, guardedDispatch, mqttTopic, runWithAbort } from "homebridge-plugin-utils";
+import { composeSignals, formatErrorMessage, guardedDispatch, mqttTopic, runWithAbort, startsWithKeyframe } from "homebridge-plugin-utils";
 import type { ProtectCameraHost } from "./camera-host.ts";
+import type { SnapshotLivestream } from "./stream-delegate.ts";
 import type { SnapshotOptions } from "unifi-protect";
 import { isPackageCameraContext } from "../types.ts";
 import { mqttTopics } from "../mqtt.ts";
@@ -18,18 +18,20 @@ const PROTECT_SNAPSHOT_CACHE_MAXAGE = 90;
 // reach HomeKit after our code produces the snapshot.
 const PROTECT_SNAPSHOT_TIMEOUT = 4990;
 
-// How long, in milliseconds from the start of an acquisition, an RTSP snapshot attempt runs alone before the controller-API attempt is started beside it. A healthy
-// RTSP attempt answers well inside this window, so the controller sees no API request on the healthy path, while a slow one still leaves the API attempt the rest of
-// the budget to answer in.
+// How long, in milliseconds from the start of an acquisition, a livestream snapshot attempt runs alone before the controller-API attempt is started beside it. A
+// livestream that starts cold opens on a keyframe and answers well inside this window, so the controller sees no API request on the healthy path. One that joins a
+// stream already running waits for a fragment of it that starts with a keyframe, which can take a keyframe interval or longer, and the API attempt then still has
+// the rest of the budget to answer in.
 const PROTECT_SNAPSHOT_HEDGE_DELAY = 2500;
 
-// The time, in milliseconds, always held back from the end of the acquisition budget for killing and reaping the losing RTSP attempt. The hedge's cleanup waits for
-// that attempt's FFmpeg to exit before the image it settled on leaves, so a cutoff on the budget's end itself would let the kill run past HomeKit's limit and lose an
-// image already in hand.
+// The time, in milliseconds, always held back from the end of the acquisition budget for ending the losing livestream attempt, whether it started its stream cold or
+// joined one already running: one still reading releases its subscription as its abort lands, and one already decoding its keyframe has its FFmpeg killed and
+// reaped. The hedge's cleanup waits for that attempt to settle before the image it settled on leaves, so a cutoff on the budget's end itself would let that teardown
+// run past HomeKit's limit and lose an image already in hand.
 const PROTECT_SNAPSHOT_REAPING_RESERVE = 250;
 
-// How long, in milliseconds, a controller-API image in hand waits for a still-running RTSP attempt's higher-quality image. The wait is short so snapshots stay
-// responsive, yet long enough for a nearly finished RTSP attempt to still answer, and the cutoff ends it sooner when the cutoff comes first.
+// How long, in milliseconds, a controller-API image in hand waits for a still-running livestream attempt's higher-quality image. The wait is short so snapshots stay
+// responsive, yet long enough for a nearly finished livestream attempt to still answer, and the cutoff ends it sooner when the cutoff comes first.
 const PROTECT_SNAPSHOT_HELD_IMAGE_WAIT = 1000;
 
 // The time, in milliseconds, held back from the end of the acquisition budget for the crop pass a controller-API image needs, held back only when cropping is enabled
@@ -38,17 +40,17 @@ const PROTECT_SNAPSHOT_HELD_IMAGE_WAIT = 1000;
 const PROTECT_SNAPSHOT_CROP_ALLOWANCE = 1000;
 
 // The tag for each source a snapshot can be answered from. The hedge reports its winner under the same tags, and the debug line names each source by its label.
-type SnapshotSourceTag = "api" | "cache" | "keyframe" | "rtsp";
+type SnapshotSourceTag = "api" | "cache" | "keyframe" | "livestream";
 
 // The tags of the sources the hedge races, drawn from the tags above, so the hedge's attempts and its winner carry the tag every other answer does.
-type HedgedSourceTag = Extract<SnapshotSourceTag, "api" | "rtsp">;
+type HedgedSourceTag = Extract<SnapshotSourceTag, "api" | "livestream">;
 
 // The label of each source the snapshot path names itself. The newest keyframe is named by the delegate that holds it, which knows what it comes from.
 const SNAPSHOT_SOURCE_LABELS: Readonly<Record<Exclude<SnapshotSourceTag, "keyframe">, string>> = {
 
   api: "Protect controller",
   cache: "cached snapshot",
-  rtsp: "RTSP stream"
+  livestream: "livestream"
 };
 
 // The newest keyframe's image, with the label of what the keyframe came from. The label is the delegate's that held the keyframe, read as it hands the keyframe over,
@@ -79,9 +81,9 @@ function answerFrom(source: SourceAnswer["source"], image: Nullable<Buffer>): Nu
 /**
  * The quiet answer to a failed FFmpeg process, handed as onFailed to a one-shot pipeline whose non-zero exit is routine rather than exceptional: it logs one debug
  * line in place of HBPU's error report of the command and its stderr, which would otherwise fill the log on every routine failure. A snapshot source is such a
- * pipeline: the keyframe and RTSP sources are tried in turn, so a miss simply falls through to the next source. The timeshift supervisor's hardware decoder check is
- * too: it reads only whether FFmpeg reports the decoder's refusal, which HBPU records whatever the exit. The separate crop pipeline keeps HBPU's report, since a crop
- * failure is genuinely noteworthy.
+ * pipeline: the keyframe and livestream sources are tried in turn, so a miss simply falls through to the next source. The timeshift supervisor's hardware decoder
+ * check is too: it reads only whether FFmpeg reports the decoder's refusal, which HBPU records whatever the exit. The separate crop pipeline keeps HBPU's report,
+ * since a crop failure is genuinely noteworthy.
  *
  * @param log - The logger the debug line is written to, the camera's own.
  *
@@ -117,7 +119,8 @@ export class ProtectSnapshot {
     this._snapshotInFlight = null;
   }
 
-  // Return a snapshot for use by HomeKit. Concurrent requests for the same camera are coalesced into a single acquisition to avoid spawning duplicate FFmpeg pipelines.
+  // Return a snapshot for use by HomeKit. Concurrent requests for the same camera are coalesced into a single acquisition to avoid duplicate FFmpeg pipelines and
+  // livestreams.
   public async getSnapshot(request?: SnapshotRequest): Promise<Nullable<Buffer>> {
 
     // If we aren't connected, we're done. Reachability is the single honest fact here: it composes the controller's connection health with this camera's online state, so
@@ -147,8 +150,8 @@ export class ProtectSnapshot {
     }
   }
 
-  // Acquire a snapshot from each source in priority order, hedging a slow RTSP attempt with the Protect API, applying crop if needed, and falling back to the cache on
-  // timeout.
+  // Acquire a snapshot from each source in priority order, hedging a slow livestream attempt with the Protect API, applying crop if needed, and falling back to the
+  // cache on timeout.
   private async acquireSnapshot(request?: SnapshotRequest): Promise<Nullable<Buffer>> {
 
     // See if we have an image cached that we can use, if needed.
@@ -163,14 +166,15 @@ export class ProtectSnapshot {
     // images and doesn't always produce them reliably. Fortunately, we have a few options. We retrieve snapshots by trying to use the following sources, in order:
     //
     // - Newest keyframe    the delegate holds one from the stream it runs, which spares querying the Protect controller and gives us the highest quality image.
-    // - RTSP stream        queries the Protect controller, but allows us to capture the highest quality image available.
+    // - Livestream         opens a short livestream through the Protect controller's livestream API, the one the delegate names, and releases it once it delivers a
+    //                      keyframe, which gives us a high quality image from the camera's own stream.
     // - Protect API        requests a snapshot from the Protect controller. This is an error-prone task for the Protect controller and produces lower quality images.
-    //                      It starts the moment RTSP declines, or beside a still-running RTSP attempt once the hedge delay has passed since the acquisition began.
-    //                      While RTSP and the API run together, the first image wins, except that an API image waits briefly for RTSP's, never past the grace
-    //                      cutoff near the deadline.
+    //                      It starts the moment the livestream declines, or beside a still-running livestream attempt once the hedge delay has passed since the
+    //                      acquisition began. While the livestream and the API run together, the first image wins, except that an API image waits briefly for the
+    //                      livestream's, never past the grace cutoff near the deadline.
     // - Cached snapshot    returns the last snapshot we have taken, assuming it isn't too old.
     //
-    // The exception to this is package cameras - we try the Protect API before the RTSP stream there because the lower frame rate of the camera causes a lengthier
+    // The exception to this is package cameras - we try the Protect API before the livestream there because the lower frame rate of the camera causes a lengthier
     // response time.
     //
     // We run the whole acquisition under an abort signal so the timeout below actually cancels in-flight work - the controller snapshot request and every FFmpeg pipeline
@@ -188,11 +192,12 @@ export class ProtectSnapshot {
       // No snapshot yet, let's try again.
       if(!snapAttempt) {
 
-        // We treat package cameras uniquely - the Protect API is tried before RTSP because the lower frame rate of package cameras causes a lengthier RTSP response.
+        // We treat package cameras uniquely - the Protect API is tried before the livestream because the lower frame rate of package cameras causes a lengthier
+        // livestream response.
         if(isPackageCameraContext(this.protectCamera.accessory.context)) {
 
           snapAttempt = answerFrom("api", await this.snapFromController({ height: request?.height, packageCamera: true, signal, width: request?.width }));
-          snapAttempt ??= answerFrom("rtsp", await this.snapFromRtsp(request, signal));
+          snapAttempt ??= answerFrom("livestream", await this.snapFromLivestream(request, signal));
         } else {
 
           snapAttempt = await hedgeSnapshotAttempts({
@@ -200,7 +205,7 @@ export class ProtectSnapshot {
             api: (attemptSignal) => this.snapFromController({ height: request?.height, signal: attemptSignal, width: request?.width }),
             clock: this.clock,
             cutoffAt: snapshotCutoff({ cropping: this.protectCamera.hints.crop, startedAt }),
-            rtsp: (attemptSignal) => this.snapFromRtsp(request, attemptSignal),
+            livestream: (attemptSignal) => this.snapFromLivestream(request, attemptSignal),
             signal,
             startedAt
           });
@@ -318,9 +323,9 @@ export class ProtectSnapshot {
     }
 
     // Ask the delegate for its newest keyframe, a freshness-aware answer, then serve ONLY fresh content. A stale or empty answer declines here so acquisition falls
-    // through to the RTSP/API sources and caches nothing from it - a stalled stream must never serve, and then cache, a frozen image. There is no reconcile kick on a
-    // decline: the supervisor's identity-keyed already-running check makes a same-lens kick a no-op, and recovering a stalled subscription is the pool's media
-    // watchdog's job. The label of what the keyframe came from is read from the same delegate in the same turn, and it travels with the answer past the FFmpeg run.
+    // through to the livestream and API sources and caches nothing from it - a stalled stream must never serve, and then cache, a frozen image. There is no reconcile
+    // kick on a decline: the supervisor's identity-keyed already-running check makes a same-lens kick a no-op, and recovering a stalled subscription is the pool's
+    // media watchdog's job. The label of what the keyframe came from is read from the same delegate in the same turn, and it travels with the answer past the FFmpeg run.
     const source = stream.latestKeyframe();
     const label = stream.keyframeSource;
 
@@ -335,60 +340,80 @@ export class ProtectSnapshot {
       return null;
     }
 
-    // Use the fresh keyframe buffer to create a snapshot image. Options we use are:
-    //
-    // -r fps                     Set the input frame rate for the video stream.
-    // -probesize number          How many bytes should be analyzed for stream information.
-    // -f mp4                     Specify that our input will be an MP4 file.
-    // -i pipe:0                  Read input from standard input.
-    const ffmpegOptions = [
-
-      "-r", source.fps.toString(),
-      "-probesize", source.data.length.toString(),
-      "-f", "mp4",
-      "-i", "pipe:0"
-    ];
-
-    const image = await this.snapFromFfmpeg(ffmpegOptions, signal, request, source.data);
+    const image = await this.snapFromFfmpeg({ data: source.data, fps: source.fps, request, signal });
 
     return image ? { image, label, source: "keyframe" } : null;
   }
 
-  // Snapshots using the Protect RTSP endpoints as the source.
-  private async snapFromRtsp(request: SnapshotRequest | undefined, signal: AbortSignal): Promise<Nullable<Buffer>> {
+  /* Snapshots using a short livestream as the source: the one the delegate names for a snapshot, opened for this attempt alone and released once it delivers a
+   * fragment that starts with a keyframe, before FFmpeg turns that fragment into an image. The attempt's signal is the livestream's own, so its abort releases the
+   * subscription wherever the read stands - establishing, waiting between fragments or reading - and wakes a read waiting on a stream that never delivers. A stream
+   * that joins one already running reads past the fragments ahead of its next keyframe, and one that reaches none before the attempt ends leaves the controller's
+   * snapshot to answer. The attempt answers null on every failure, a stream that ends in an error included, with at most one debug line: a stream it joined is
+   * recovered, healed and narrated by that stream's owner, never by a snapshot that held it for a moment.
+   */
+  private async snapFromLivestream(request: SnapshotRequest | undefined, signal: AbortSignal): Promise<Nullable<Buffer>> {
+
+    const stream = this.protectCamera.stream;
 
     // If we aren't generating high resolution snapshots, we're done.
-    if(!this.protectCamera.stream || !this.protectCamera.hints.highResSnapshots) {
+    if(!stream || !this.protectCamera.hints.highResSnapshots) {
 
       return null;
     }
 
-    // Grab the highest quality stream we have available.
-    const channelProfile = this.protectCamera.selectChannel(PROTECT_MAX_SOURCE_WIDTH, PROTECT_MAX_SOURCE_HEIGHT, { bias: "higher" });
-
-    if(!channelProfile) {
+    // A stale keyframe means the camera's stream is running but has stopped delivering, and a snapshot's livestream would join that same stalled session. Declining
+    // here leaves the controller's snapshot to answer at once, rather than after the hedge delay.
+    if(stream.latestKeyframe().kind === "stale") {
 
       return null;
     }
 
-    // Use the RTSP stream to generate a snapshot image. Options we use are:
-    //
-    // -avioflags direct          Tell FFmpeg to minimize buffering to reduce latency for more realtime processing.
-    // -r fps                     Set the input frame rate for the video stream.
-    // -probesize number          How many bytes should be analyzed for stream information, the delegate's self-tuned value where it tunes one and the camera's
-    //                            configured value otherwise.
-    // -rtsp_transport tcp        Tell the RTSP stream handler that we're looking for a TCP connection.
-    // -i channelProfile.url           RTSPS URL to get our input stream from.
-    const ffmpegOptions = [
+    const livestream = stream.snapshotLivestream();
 
-      "-avioflags", "direct",
-      "-r", channelProfile.channel.fps.toString(),
-      "-probesize", (this.protectCamera.stream.probesize ?? this.protectCamera.hints.probesize).toString(),
-      "-rtsp_transport", "tcp",
-      "-i", channelProfile.url
-    ];
+    if(!livestream) {
 
-    return this.snapFromFfmpeg(ffmpegOptions, signal, request);
+      return null;
+    }
+
+    try {
+
+      const data = await this.readKeyframe(livestream, signal);
+
+      return data ? await this.snapFromFfmpeg({ data, fps: livestream.channelProfile.channel.fps, request, signal }) : null;
+    } catch(error) {
+
+      this.log.debug("Unable to take a snapshot from the livestream: %s.", formatErrorMessage(error));
+
+      return null;
+    }
+  }
+
+  // Read a snapshot's livestream until it delivers a fragment that starts with a keyframe, answering the stream's init and that fragment as one fMP4, or null when the
+  // stream ends first. The subscription lives for this read alone, and leaving it by any path - the answer, the stream's end or a throw - releases it.
+  private async readKeyframe(livestream: SnapshotLivestream, signal: AbortSignal): Promise<Nullable<Buffer>> {
+
+    await using subscription = this.protectCamera.livestream(livestream.channelProfile, { ...livestream.options, signal });
+
+    let init: Nullable<Buffer> = null;
+
+    for await(const segment of subscription) {
+
+      // A reconnect delivers a fresh init ahead of its media, and a fragment decodes only against the init its own run of the stream began with.
+      if(segment.type === "init") {
+
+        init = segment.data;
+
+        continue;
+      }
+
+      if(init && startsWithKeyframe(segment.data)) {
+
+        return Buffer.concat([ init, segment.data ]);
+      }
+    }
+
+    return null;
   }
 
   // Snapshots using the Protect controller's snapshot command as the source. This is the unifi-protect library's camera projection snapshot, exposed through the
@@ -406,8 +431,11 @@ export class ProtectSnapshot {
     }
   }
 
-  // Generate a snapshot using FFmpeg.
-  private async snapFromFfmpeg(ffmpegInputOptions: string[], signal: AbortSignal, request?: SnapshotRequest, buffer?: Buffer): Promise<Nullable<Buffer>> {
+  // Generate a snapshot using FFmpeg from a minimal fMP4, an init and a fragment that starts with a keyframe, which every FFmpeg source hands over: the newest
+  // keyframe's, or the one a snapshot's livestream delivered.
+  private async snapFromFfmpeg(options: { data: Buffer; fps: number; request?: SnapshotRequest; signal: AbortSignal }): Promise<Nullable<Buffer>> {
+
+    const { data, fps, request, signal } = options;
 
     if(!this.protectCamera.stream) {
 
@@ -425,6 +453,10 @@ export class ProtectSnapshot {
     // -max_delay 500000    Set an upper limit on how much time FFmpeg can take in demuxing packets.
     // -flags low_delay     Tell FFmpeg to optimize for low delay / realtime decoding.
     // -skip_frame          Only decode and process I-frames to ensure we always get a complete image when taking a snapshot.
+    // -r fps               Set the input frame rate for the video stream.
+    // -probesize number    How many bytes should be analyzed for stream information, the whole input.
+    // -f mp4               Specify that our input will be an MP4 file.
+    // -i pipe:0            Read input from standard input.
     // -fps_mode vfr        Ensure we deal with any variable frame rates that might occur.
     // -frames:v 1          Extract a single video frame for the output.
     // -q:v 2               Set the quality output of the JPEG output.
@@ -437,7 +469,10 @@ export class ProtectSnapshot {
       "-max_delay", "500000",
       "-flags", "low_delay",
       "-skip_frame", "nointra",
-      ...ffmpegInputOptions,
+      "-r", fps.toString(),
+      "-probesize", data.length.toString(),
+      "-f", "mp4",
+      "-i", "pipe:0",
       "-fps_mode", "vfr",
       "-frames:v", "1",
       "-q:v", "2"
@@ -463,10 +498,9 @@ export class ProtectSnapshot {
     }
 
     // Run FFmpeg once through the platform's exec process factory. The composed signal ties this pipeline's lifetime to the acquisition deadline, so a timeout kills
-    // the child rather than leaving it running. When we have a keyframe it is fed as canned stdin; the RTSP source reads from its input URL and supplies no
-    // stdin.
+    // the child rather than leaving it running. The fMP4 is fed as canned stdin.
     const ffmpeg = this.protectCamera.platform.execProcessFactory.create(this.protectCamera.stream.ffmpegOptions, { args: commandLineOptions,
-      onFailed: quietOnFailed(this.log), signal, stdin: buffer });
+      onFailed: quietOnFailed(this.log), signal, stdin: data });
 
     // Retrieve the snapshot. The result accessor rejects only when the child never spawned (e.g., a missing FFmpeg binary), which we treat as this source failing so the
     // acquisition falls through to the next source rather than letting the error escape.
@@ -561,8 +595,8 @@ export class ProtectSnapshot {
 export type SnapshotAttempt = (signal: AbortSignal) => Promise<Nullable<Buffer>>;
 
 /**
- * The image a hedged acquisition settled on and the source it came from. A controller-API image still needs its crop pass, which the FFmpeg-backed RTSP source
- * applies in its own pipeline.
+ * The image a hedged acquisition settled on and the source it came from. A controller-API image still needs its crop pass, which the livestream source applies in
+ * its own FFmpeg pipeline.
  */
 export interface HedgedSnapshot {
 
@@ -578,9 +612,9 @@ interface AttemptAnswer {
 }
 
 /**
- * The clock time past which the hedge hands back a held controller-API image without waiting further for RTSP: the acquisition budget less the reaping reserve, and
- * less the crop allowance too when cropping is enabled, because a controller-API image then still has its crop pass to run. An image the hedge settles on by this
- * time leaves inside HomeKit's limit, with the losing attempt reaped and any crop pass run.
+ * The clock time past which the hedge hands back a held controller-API image without waiting further for the livestream: the acquisition budget less the reaping
+ * reserve, and less the crop allowance too when cropping is enabled, because a controller-API image then still has its crop pass to run. An image the hedge
+ * settles on by this time leaves inside HomeKit's limit, with the losing attempt reaped and any crop pass run.
  *
  * @param options           - Cutoff inputs.
  * @param options.cropping  - Whether the camera's snapshots are cropped, so a controller-API image needs a crop pass after the hedge.
@@ -616,35 +650,37 @@ export function snapshotFilterArgs({ cropping, ffmpegOptions, request }: { cropp
 }
 
 /**
- * Run an RTSP snapshot attempt with a delayed controller-API attempt hedged beside it, and answer with the best image the acquisition budget allows.
+ * Run a livestream snapshot attempt with a delayed controller-API attempt hedged beside it, and answer with the best image the acquisition budget allows.
  *
- * RTSP starts at once and runs alone until the hedge delay has passed, measured from the acquisition's start rather than from RTSP's, so the time the keyframe source
- * already spent counts. If RTSP is still running then, the controller-API attempt starts beside it, and RTSP declining before that point starts the API attempt at once
- * instead. The first image to arrive wins, with one preference for RTSP's higher-quality image: an API image that arrives while RTSP is still running is held for at
- * most the held-image wait, measured from the moment it arrived, and never past the cutoff the caller computes with snapshotCutoff. RTSP answering with an image
- * while the API image is held replaces it, and RTSP failing hands it back at once.
+ * The livestream starts at once and runs alone until the hedge delay has passed, measured from the acquisition's start rather than from the livestream's, so the
+ * time the keyframe source already spent counts. If the livestream is still running then, the controller-API attempt starts beside it, and the livestream declining
+ * before that point starts the API attempt at once instead. The first image to arrive wins, with one preference for the livestream's higher-quality image: an API
+ * image that arrives while the livestream is still running is held for at most the held-image wait, measured from the moment it arrived, and never past the cutoff
+ * the caller computes with snapshotCutoff. The livestream answering with an image while the API image is held replaces it, and the livestream failing hands it
+ * back at once.
  *
  * Each attempt runs under its own AbortController composed with the acquisition's signal, and every path out of this function aborts each attempt and waits for every
  * one it started to settle, so the loser never outlives the call. That is required, not incidental: runWithAbort releases the acquisition's deadline the moment its
  * function returns, so an attempt left running here would run on with nothing bounding it. The acquisition signal's own abort reaches each attempt through the
  * composition. The hedge's state - each attempt's controller, the timers, which source won - lives in this call and ends with it.
  *
- * @param options           - Hedge inputs.
- * @param options.api       - The controller-API attempt.
- * @param options.clock     - The clock the hedge point, the held-image wait and the cutoff are armed on.
- * @param options.cutoffAt  - The clock time past which a held controller-API image is handed back without waiting further for RTSP, as snapshotCutoff computes it.
- * @param options.rtsp      - The RTSP attempt.
- * @param options.signal    - The acquisition's signal, whose abort ends every attempt.
- * @param options.startedAt - The clock time the acquisition's budget started, which the hedge delay is measured from.
+ * @param options            - Hedge inputs.
+ * @param options.api        - The controller-API attempt.
+ * @param options.clock      - The clock the hedge point, the held-image wait and the cutoff are armed on.
+ * @param options.cutoffAt   - The clock time past which a held controller-API image is handed back without waiting further for the livestream, as snapshotCutoff
+ *                             computes it.
+ * @param options.livestream - The livestream attempt.
+ * @param options.signal     - The acquisition's signal, whose abort ends every attempt.
+ * @param options.startedAt  - The clock time the acquisition's budget started, which the hedge delay is measured from.
  *
  * @returns The winning image and its source, or null when neither attempt produced one.
  */
-export async function hedgeSnapshotAttempts(options: { api: SnapshotAttempt; clock: Clock; cutoffAt: number; rtsp: SnapshotAttempt; signal: AbortSignal;
+export async function hedgeSnapshotAttempts(options: { api: SnapshotAttempt; clock: Clock; cutoffAt: number; livestream: SnapshotAttempt; signal: AbortSignal;
   startedAt: number; }): Promise<Nullable<HedgedSnapshot>> {
 
-  const { api, clock, cutoffAt, rtsp, signal, startedAt } = options;
+  const { api, clock, cutoffAt, livestream, signal, startedAt } = options;
   const apiController = new AbortController();
-  const rtspController = new AbortController();
+  const livestreamController = new AbortController();
   const timers: Disposable[] = [];
 
   // Answer when the clock reaches an instant. An instant already behind us answers on the clock's next turn.
@@ -662,9 +698,9 @@ export async function hedgeSnapshotAttempts(options: { api: SnapshotAttempt; clo
 
   // Every attempt this call starts, which the cleanup waits on before the call returns.
   const started: Promise<AttemptAnswer>[] = [];
-  const rtspAnswer = rtsp(composeSignals(signal, rtspController.signal)).then((image): AttemptAnswer => ({ image, kind: "rtsp" }));
+  const livestreamAnswer = livestream(composeSignals(signal, livestreamController.signal)).then((image): AttemptAnswer => ({ image, kind: "livestream" }));
 
-  started.push(rtspAnswer);
+  started.push(livestreamAnswer);
 
   let apiAnswer: Nullable<Promise<AttemptAnswer>> = null;
 
@@ -682,13 +718,13 @@ export async function hedgeSnapshotAttempts(options: { api: SnapshotAttempt; clo
 
   try {
 
-    // RTSP runs alone until the hedge point.
-    const early = await Promise.race([ rtspAnswer, reach(startedAt + PROTECT_SNAPSHOT_HEDGE_DELAY) ]);
+    // The livestream runs alone until the hedge point.
+    const early = await Promise.race([ livestreamAnswer, reach(startedAt + PROTECT_SNAPSHOT_HEDGE_DELAY) ]);
 
-    if(early.kind === "rtsp") {
+    if(early.kind === "livestream") {
 
-      // RTSP answered before the hedge point. Its image wins outright, and its decline starts the controller-API attempt at once, unless the acquisition itself has
-      // already ended.
+      // The livestream answered before the hedge point. Its image wins outright, and its decline starts the controller-API attempt at once, unless the acquisition
+      // itself has already ended.
       if(early.image || signal.aborted) {
 
         return winner(early);
@@ -697,26 +733,26 @@ export async function hedgeSnapshotAttempts(options: { api: SnapshotAttempt; clo
       return winner(await startApi());
     }
 
-    // The hedge point passed with RTSP still running, so the controller-API attempt starts beside it and the first answer decides what we wait for next.
-    const first = await Promise.race([ rtspAnswer, startApi() ]);
+    // The hedge point passed with the livestream still running, so the controller-API attempt starts beside it and the first answer decides what we wait for next.
+    const first = await Promise.race([ livestreamAnswer, startApi() ]);
 
-    // RTSP answered first: its image wins, and its failure leaves the controller-API attempt to answer.
-    if(first.kind === "rtsp") {
+    // The livestream answered first: its image wins, and its failure leaves the controller-API attempt to answer.
+    if(first.kind === "livestream") {
 
       return first.image ? winner(first) : winner(await startApi());
     }
 
-    // The controller-API attempt answered first with nothing, so RTSP's answer is the only one left.
+    // The controller-API attempt answered first with nothing, so the livestream's answer is the only one left.
     if(!first.image) {
 
-      return winner(await rtspAnswer);
+      return winner(await livestreamAnswer);
     }
 
-    // The controller-API attempt has just answered first with an image. We hold it for RTSP's until RTSP finishes, the held-image wait has passed since that answer,
-    // or the cutoff passes, whichever comes first.
-    const late = await Promise.race([ rtspAnswer, reach(Math.min(cutoffAt, clock.now() + PROTECT_SNAPSHOT_HELD_IMAGE_WAIT)) ]);
+    // The controller-API attempt has just answered first with an image. We hold it for the livestream's until the livestream finishes, the held-image wait has passed
+    // since that answer, or the cutoff passes, whichever comes first.
+    const late = await Promise.race([ livestreamAnswer, reach(Math.min(cutoffAt, clock.now() + PROTECT_SNAPSHOT_HELD_IMAGE_WAIT)) ]);
 
-    return ((late.kind === "rtsp") && late.image) ? winner(late) : winner(first);
+    return ((late.kind === "livestream") && late.image) ? winner(late) : winner(first);
   } finally {
 
     // Disarm whatever instant has not arrived, abort every attempt - a settled attempt ignores the abort - and wait for each attempt we started to settle.
@@ -726,7 +762,7 @@ export async function hedgeSnapshotAttempts(options: { api: SnapshotAttempt; clo
     }
 
     apiController.abort();
-    rtspController.abort();
+    livestreamController.abort();
 
     await Promise.allSettled(started);
   }

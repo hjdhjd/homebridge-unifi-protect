@@ -8,23 +8,26 @@
  * what a rebuild and a late capability do, which cameras carry the talkback start and publish a Speaker, the source notes at each edge of the camera and its package
  * camera, the membership reconcile's note among them, the status light and night vision writes the stack reports and the refusal an unavailable camera answers one
  * with, and the fallback to the single-tier camera stack where the stack refuses the camera. A row that reads the delegate production builds hands the factory double the
- * production factory. The stand-in host goes onto the API double before anything is built, since every owner copies `api.hap` as it is constructed, and the rows
- * that read HAP-NodeJS's own stack run in the local run alone.
+ * production factory. The stand-in host and the released host each go onto the API double before anything is built, since every owner copies `api.hap` as it is
+ * constructed, and the rows that read HAP-NodeJS's own stack build on the HAP-NodeJS every suite loads and run in the local run alone.
  *
  * Every camera, channel and identifier here is invented.
  */
 import type { Camera, ProtectCameraChannelConfig } from "unifi-protect";
-import { Characteristic, REAL_TIER_STACK_SKIP, Service, TestStateStore, makeProtectState, makeTestAccessory, makeTierHost } from "../../testing.helpers.ts";
+import { Characteristic, REAL_TIER_STACK_SKIP, Service, TestStateStore, makeProtectState, makeReleasedHost, makeTestAccessory,
+  makeTierHost } from "../../testing.helpers.ts";
 import { FfmpegCodecs, HAPStatus, parseFfmpegVersionParts } from "homebridge-plugin-utils";
 import { ProtectStreamingDelegate, streamingDelegateFactory } from "../../media/stream.ts";
 import { TestCameraProjection, makeCameraConfig } from "../testing.helpers.ts";
-import { TestLivestreamProcessFactory, hapStatus, logCount, settle, triggerSet } from "homebridge-plugin-utils/testing";
+import { TestLivestreamProcessFactory, formatLogEntry, hapStatus, logCount, settle, triggerSet } from "homebridge-plugin-utils/testing";
 import type { TestProtectAccessory, TestStreamingDelegateFactory, TestTierController, TestTierHost } from "../../testing.helpers.ts";
 import { afterEach, describe, test } from "node:test";
 import { featureOptionCategories, featureOptions } from "../../options.ts";
 import { makeTestNvr, restoreAccessories } from "../../nvr/testing.helpers.ts";
 import { validOption, validOptionCategory } from "../../webui/option-scope.ts";
+import type { Nullable } from "homebridge-plugin-utils";
 import { PACKAGE_CHANNEL_NAME } from "../../media/resolution.ts";
+import { PROTECT_HKSV_PREBUFFER } from "../../settings.ts";
 import { ProtectCamera } from "./camera.ts";
 import type { ProtectCameraPackage } from "./camera-package.ts";
 import type { ProtectNvr } from "../../nvr/nvr.ts";
@@ -96,21 +99,27 @@ afterEach(() => {
   }
 });
 
-/* Build a REAL ProtectCamera, on the stand-in host where a row asks for it and on the released host otherwise. The camera can back HomeKit Secure Video by default and
- * names the codec a row gives it, and its controller holds the recording MQTT double, which a row reads the camera's topics from. A row that reads the delegate
- * production builds asks for the production factory, or hands one of its own, which the factory double hands every create. A row that needs the record or the
- * accessories in a state of its own before the camera is built seeds them, and a row that reads the RTSP-debug feed hands the factory its process is built through.
+/* The stack a row's host carries: the stand-in host's, none on a released host, or the one the HAP-NodeJS every suite loads carries, HAP-NodeJS's own in the local
+ * run and none in CI, which the rows that read HAP-NodeJS's own stack build on.
+ */
+type HostStack = "installed" | "none" | "stand-in";
+
+/* Build a REAL ProtectCamera on the host a row names by the stack it carries. The camera can back HomeKit Secure Video by default and names the codec a row gives it,
+ * and its controller holds the recording MQTT double, which a row reads the camera's topics from. A row that reads the delegate production builds asks for the
+ * production factory, or hands one of its own, which the factory double hands every create. A row that needs the record or the accessories in a state of its own
+ * before the camera is built seeds them, and a row that reads the RTSP-debug feed hands the factory its process is built through.
  */
 async function buildCamera(options: { channels?: ProtectCameraChannelConfig[]; codec: string; featureFlags?: Partial<TestCameraFeatureFlags>;
-  livestreamProcessFactory?: TestLivestreamProcessFactory; production?: StreamingDelegateFactory | true; seed?: (seeding: CameraSeeding) => void; stack: boolean;
+  livestreamProcessFactory?: TestLivestreamProcessFactory; production?: StreamingDelegateFactory | true; seed?: (seeding: CameraSeeding) => void; stack: HostStack;
   userOptions?: string[]; withTier?: (tier: TestTierHost) => void; }): Promise<BuiltCamera> {
 
-  const tier = options.stack ? makeTierHost() : null;
+  const tier = (options.stack === "stand-in") ? makeTierHost() : null;
+  const api = tier?.api ?? ((options.stack === "none") ? makeReleasedHost().api : null);
   const cameraConfig = makeCameraConfig({ channels: options.channels ?? RTSP_CHANNELS, featureFlags: { hasMotionDetection: true, ...options.featureFlags },
     mac: "0A0B0C000001", name: "Invented Camera", videoCodec: options.codec });
   const store = new TestStateStore(makeProtectState({ cameras: [cameraConfig] }));
   const { controller: abort, factory, logEntries, mqtt, nvr } = makeTestNvr({ codecSupport: CODECS, livestreamProcessFactory: options.livestreamProcessFactory,
-    mqtt: true, sharedPlatform: tier ? { accessories: [], api: tier.api } : undefined, store, userOptions: options.userOptions });
+    mqtt: true, sharedPlatform: api ? { accessories: [], api } : undefined, store, userOptions: options.userOptions });
   const projection = new TestCameraProjection(cameraConfig.id, store);
 
   assert.ok(mqtt, "the recording MQTT double is installed");
@@ -157,8 +166,8 @@ describe("the streaming-delegate factory on both hosts", () => {
   test("an HEVC camera that can back HKSV gets the tier delegate where the host carries the stack, and the single-tier camera stack's delegate on a released " +
     "host", async () => {
 
-    const stack = await buildCamera({ codec: "h265", production: true, stack: true });
-    const released = await buildCamera({ codec: "h265", production: true, stack: false });
+    const stack = await buildCamera({ codec: "h265", production: true, stack: "stand-in" });
+    const released = await buildCamera({ codec: "h265", production: true, stack: "none" });
 
     assert.ok(stack.factory.productionDelegates[0] instanceof ProtectTierDelegate, "the stand-in host builds the tier delegate");
     assert.equal(stack.camera.usesTierStack, true, "for a camera holding the tier decision");
@@ -170,13 +179,13 @@ describe("the streaming-delegate factory on both hosts", () => {
 
     for(const codec of [ "h264", "av1" ]) {
 
-      for(const stack of [ true, false ]) {
+      for(const stack of [ "stand-in", "none" ] as const) {
 
         // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
         const { camera, factory } = await buildCamera({ codec, production: true, stack });
 
         assert.equal(factory.productionDelegates.length, 1, codec + " builds one delegate");
-        assert.ok(factory.productionDelegates[0] instanceof ProtectStreamingDelegate, codec + (stack ? " on the stand-in host" : " on a released host"));
+        assert.ok(factory.productionDelegates[0] instanceof ProtectStreamingDelegate, codec + ((stack === "stand-in") ? " on the stand-in host" : " on a released host"));
         assert.equal(camera.usesTierStack, false, codec + " decides the single-tier camera stack");
       }
     }
@@ -192,7 +201,7 @@ describe("a camera on a released host", () => {
     for(const codec of [ "h265", "h264" ]) {
 
       // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
-      const { camera, factory, id, projection, store } = await buildCamera({ channels: CHANNELS, codec, stack: false, userOptions: RTSP_AND_PINS });
+      const { camera, factory, id, projection, store } = await buildCamera({ channels: CHANNELS, codec, stack: "none", userOptions: RTSP_AND_PINS });
 
       // The controller takes the enable, which the channels observer reads before the camera derives again.
       store.pushCameraPatch(id, { channels: RTSP_CHANNELS });
@@ -214,7 +223,7 @@ describe("a camera on a host carrying the stack", () => {
 
   test("an HEVC camera holds the tier decision, writes no RTSP, runs no probe, sets no channel preference and dials no RTSP", async () => {
 
-    const { camera, factory, projection } = await buildCamera({ channels: CHANNELS, codec: "h265", stack: true, userOptions: RTSP_AND_PINS });
+    const { camera, factory, projection } = await buildCamera({ channels: CHANNELS, codec: "h265", stack: "stand-in", userOptions: RTSP_AND_PINS });
     const create = factory.createCalls[0];
 
     assert.equal(camera.usesTierStack, true, "the camera holds the tier decision");
@@ -228,7 +237,7 @@ describe("a camera on a host carrying the stack", () => {
 
   test("a camera without motion detection stays on the single-tier camera stack", async () => {
 
-    const { camera } = await buildCamera({ codec: "h265", featureFlags: { hasMotionDetection: false }, stack: true });
+    const { camera } = await buildCamera({ codec: "h265", featureFlags: { hasMotionDetection: false }, stack: "stand-in" });
 
     assert.equal(camera.usesTierStack, false, "a camera that cannot back HKSV decides the single-tier camera stack");
   });
@@ -239,7 +248,7 @@ describe("a camera on a host carrying the stack", () => {
 
     // Every option that serves a camera streaming natively alone, each offered where its category's gate and its own both pass.
     const natives = [ { category: "Video", option: "Stream.Native" }, { category: "Video", option: "Stream.Available" },
-      { category: "Video", option: "Stream.AlwaysOn" }, { category: "Video.HKSV", option: "Recording.Quality" } ]
+      { category: "Video", option: "Stream.Timeshift" } ]
       .map((name) => ({ category: featureOptionCategories.find((entry) => entry.name === name.category), label: name.category + "." + name.option,
         option: featureOptions[name.category]?.find((entry) => entry.name === name.option) }));
     const stands: boolean[] = [];
@@ -249,7 +258,7 @@ describe("a camera on a host carrying the stack", () => {
       for(const hasMotionDetection of [ true, false ]) {
 
         // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
-        const { camera } = await buildCamera({ codec, featureFlags: { hasMotionDetection }, stack: true });
+        const { camera } = await buildCamera({ codec, featureFlags: { hasMotionDetection }, stack: "stand-in" });
         const record = { ...camera.ufp, modelKey: "camera" };
 
         for(const { category, label, option } of natives) {
@@ -268,7 +277,7 @@ describe("a camera on a host carrying the stack", () => {
 
   test("the decision holds across a rebuild, on the multi-tier camera stack and on the single-tier camera stack", async () => {
 
-    const onStack = await buildCamera({ codec: "h265", stack: true });
+    const onStack = await buildCamera({ codec: "h265", stack: "stand-in" });
 
     onStack.store.pushCameraPatch(onStack.id, { videoCodec: "h264" });
     onStack.store.pushCameraFeatureFlags(onStack.id, { hasSpeaker: true });
@@ -279,7 +288,7 @@ describe("a camera on a host carrying the stack", () => {
     assert.equal(onStack.factory.createCalls[1]?.probe, null, "deriving with no probe");
     assert.equal(onStack.projection.updateCalls.length, 0, "and no RTSP write");
 
-    const onSingleTier = await buildCamera({ codec: "h264", stack: true });
+    const onSingleTier = await buildCamera({ codec: "h264", stack: "stand-in" });
 
     onSingleTier.store.pushCameraPatch(onSingleTier.id, { videoCodec: "h265" });
     onSingleTier.store.pushCameraFeatureFlags(onSingleTier.id, { hasSpeaker: true });
@@ -291,7 +300,7 @@ describe("a camera on a host carrying the stack", () => {
 
   test("a late speaker and a late doorbell rebuild nothing on the tier delegate", async () => {
 
-    const { camera, factory, id, store, tier } = await buildCamera({ codec: "h265", production: true, stack: true });
+    const { camera, factory, id, store, tier } = await buildCamera({ codec: "h265", production: true, stack: "stand-in" });
     const control = tierController(camera);
 
     store.pushCameraFeatureFlags(id, { hasSpeaker: true });
@@ -307,7 +316,7 @@ describe("a camera on a host carrying the stack", () => {
   test("a speaker reported late on a camera on the stack is told once that a restart enables two-way audio, and no other camera is told", async () => {
 
     const RESTART_LINE = "Two-way audio became available after this camera was set up in HomeKit. Restart Homebridge to enable it.";
-    const late = await buildCamera({ codec: "h265", production: true, stack: true });
+    const late = await buildCamera({ codec: "h265", production: true, stack: "stand-in" });
 
     assert.equal(logCount(late.logEntries, "info", RESTART_LINE), 0, "the vacuity guard: nothing is told before the speaker is reported");
 
@@ -332,7 +341,7 @@ describe("a camera on a host carrying the stack", () => {
     for(const { codec, featureFlags, label, userOptions } of cases) {
 
       // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
-      const { id, logEntries, store } = await buildCamera({ codec, featureFlags, production: true, stack: true, userOptions });
+      const { id, logEntries, store } = await buildCamera({ codec, featureFlags, production: true, stack: "stand-in", userOptions });
 
       store.pushCameraFeatureFlags(id, { hasSpeaker: true, isDoorbell: true });
       // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
@@ -357,7 +366,7 @@ describe("a camera on a host carrying the stack", () => {
     for(const { featureFlags, label, talks, userOptions } of cases) {
 
       // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
-      const { camera } = await buildCamera({ codec: "h265", featureFlags, production: true, stack: true, userOptions });
+      const { camera } = await buildCamera({ codec: "h265", featureFlags, production: true, stack: "stand-in", userOptions });
 
       assert.ok(camera.stream instanceof ProtectTierDelegate, label + " stands on the tier delegate");
       assert.equal(typeof camera.stream.talkbackStarted, talks ? "function" : "undefined", label + (talks ? " carries the talkback start" : " carries none"));
@@ -368,7 +377,7 @@ describe("a camera on a host carrying the stack", () => {
   test("the state and codec edges restate the camera's and its package camera's sources, and each one's connection edge restates its own", async () => {
 
     const { camera, id, store } = await buildCamera({ channels: [ ...RTSP_CHANNELS, PACKAGE_CHANNEL ], codec: "h265",
-      featureFlags: { hasPackageCamera: true, isDoorbell: true }, production: true, stack: true });
+      featureFlags: { hasPackageCamera: true, isDoorbell: true }, production: true, stack: "stand-in" });
     const parent = tierController(camera);
     const packageCamera = camera.packageCamera;
 
@@ -407,7 +416,7 @@ describe("a camera on a host carrying the stack", () => {
 
   test("a note on a camera whose record has gone states it away without throwing", async () => {
 
-    const { camera, id, store } = await buildCamera({ codec: "h265", production: true, stack: true });
+    const { camera, id, store } = await buildCamera({ codec: "h265", production: true, stack: "stand-in" });
     const control = tierController(camera);
 
     store.removeCameraRecord(id);
@@ -419,7 +428,7 @@ describe("a camera on a host carrying the stack", () => {
   test("a refused description falls back to the single-tier camera stack once, and a throw from the single-tier camera stack's delegate is not taken for a " +
     "refusal", async () => {
 
-    const refused = await buildCamera({ codec: "h265", production: true, stack: true,
+    const refused = await buildCamera({ codec: "h265", production: true, stack: "stand-in",
       withTier: (tier) => { tier.refusal = new Error("The invented description was refused."); } });
 
     assert.equal(logCount(refused.logEntries, "warn", "Unable to set this camera up with the modern iOS 27 HomeKit camera support: The invented description was " +
@@ -436,29 +445,30 @@ describe("a camera on a host carrying the stack", () => {
     assert.equal(logCount(refused.logEntries, "warn", "modern iOS 27"), 1, "and tells nothing more");
 
     const failure = new Error("The single-tier camera stack's invented delegate failed.");
-    const failing = await buildCamera({ codec: "h264", production: { create: (): never => { throw failure; } }, stack: true });
+    const failing = await buildCamera({ codec: "h264", production: { create: (): never => { throw failure; } }, stack: "stand-in" });
 
     assert.equal(failing.camera.usesTierStack, false, "a camera on the single-tier camera stack whose delegate throws");
     assert.equal(failing.camera.stream, undefined, "stands on no delegate");
     assert.equal(logCount(failing.logEntries, "warn", "modern iOS 27"), 0, "and is never told it fell back");
   });
 
-  test("the package camera never dials RTSP for a snapshot", async () => {
+  test("the package camera dials no RTSP, and its snapshots ask the livestream for its package channel", async () => {
 
     const { camera } = await buildCamera({ channels: [ ...RTSP_CHANNELS, { ...PACKAGE_CHANNEL, isRtspEnabled: true } ], codec: "h265",
-      featureFlags: { hasPackageCamera: true, isDoorbell: true }, production: true, stack: true });
+      featureFlags: { hasPackageCamera: true, isDoorbell: true }, production: true, stack: "stand-in" });
     const packageCamera = camera.packageCamera;
 
     assert.ok(packageCamera, "the doorbell composed its package camera");
     assert.equal(packageCamera.usesTierStack, true, "the package camera holds the tier decision");
     assert.equal(packageCamera.hasRtspStream, false, "with no RTSP stream");
-    assert.equal(packageCamera.selectChannel(), null, "and no channel a snapshot could dial");
+    assert.equal(packageCamera.selectChannel(), null, "and no RTSP channel to dial");
+    assert.equal(packageCamera.stream?.snapshotLivestream()?.channelProfile.channel.id, PACKAGE_CHANNEL.id, "a snapshot's livestream asks for the package channel");
   });
 
   test("on channels with RTSP on and the options that stream over RTSP elsewhere, a camera holding the tier decision has no RTSP stream and no channel to dial",
     async () => {
 
-      const { camera } = await buildCamera({ channels: RTSP_CHANNELS, codec: "h265", stack: true, userOptions: RTSP_AND_PINS });
+      const { camera } = await buildCamera({ channels: RTSP_CHANNELS, codec: "h265", stack: "stand-in", userOptions: RTSP_AND_PINS });
 
       assert.equal(camera.usesTierStack, true, "the camera holds the tier decision");
       assert.equal(camera.hasRtspStream, false, "with no RTSP stream to dial");
@@ -467,7 +477,7 @@ describe("a camera on a host carrying the stack", () => {
 
   test("a held decision writes no RTSP as the codec leaves HEVC", async () => {
 
-    const { camera, id, projection, store } = await buildCamera({ channels: CHANNELS, codec: "h265", stack: true, userOptions: RTSP_AND_PINS });
+    const { camera, id, projection, store } = await buildCamera({ channels: CHANNELS, codec: "h265", stack: "stand-in", userOptions: RTSP_AND_PINS });
 
     store.pushCameraPatch(id, { videoCodec: "h264" });
     await settle();
@@ -478,7 +488,7 @@ describe("a camera on a host carrying the stack", () => {
 
   test("an HEVC camera with the crop option on stands on the single-tier camera stack with its crop", async () => {
 
-    const { camera, factory } = await buildCamera({ codec: "h265", production: true, stack: true, userOptions: ["Enable.Video.Crop"] });
+    const { camera, factory } = await buildCamera({ codec: "h265", production: true, stack: "stand-in", userOptions: ["Enable.Video.Crop"] });
 
     assert.equal(camera.usesTierStack, false, "a cropped camera decides the single-tier camera stack");
     assert.ok(factory.productionDelegates[0] instanceof ProtectStreamingDelegate, "and stands on its delegate");
@@ -489,7 +499,7 @@ describe("a camera on a host carrying the stack", () => {
   test("an HEVC camera with native streaming off stands on the single-tier camera stack and says so once, and a camera native streaming could not serve says " +
     "nothing", async () => {
 
-    const off = await buildCamera({ codec: "h265", production: true, stack: true, userOptions: ["Disable.Video.Stream.Native"] });
+    const off = await buildCamera({ codec: "h265", production: true, stack: "stand-in", userOptions: ["Disable.Video.Stream.Native"] });
 
     assert.equal(off.camera.usesTierStack, false, "the camera decides the single-tier camera stack");
     assert.ok(off.factory.productionDelegates[0] instanceof ProtectStreamingDelegate, "and stands on its delegate");
@@ -504,7 +514,7 @@ describe("a camera on a host carrying the stack", () => {
     for(const { codec, label, userOptions } of cases) {
 
       // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
-      const { camera, logEntries } = await buildCamera({ codec, stack: true, userOptions });
+      const { camera, logEntries } = await buildCamera({ codec, stack: "stand-in", userOptions });
 
       assert.equal(camera.usesTierStack, false, label + " decides the single-tier camera stack");
       assert.equal(logCount(logEntries, "info", "Native HomeKit streaming"), 0, label + " is told nothing of the option");
@@ -517,7 +527,7 @@ describe("a camera on a host carrying the stack", () => {
 
       // eslint-disable-next-line no-await-in-loop -- Each doorbell is its own case.
       const built = await buildCamera({ channels: [ ...RTSP_CHANNELS, PACKAGE_CHANNEL ], codec: "h265", featureFlags: { hasPackageCamera: true, isDoorbell: true },
-        production: true, stack: true, userOptions: [option] });
+        production: true, stack: "stand-in", userOptions: [option] });
       const { camera } = built;
       const { packageCamera } = camera;
 
@@ -533,9 +543,9 @@ describe("a camera on a host carrying the stack", () => {
   test("a camera on the multi-tier camera stack registers no RTSP information topic, a camera on the single-tier camera stack registers one, and a camera that " +
     "falls back registers one, once", async () => {
 
-    const native = await buildCamera({ codec: "h265", production: true, stack: true });
-    const legacy = await buildCamera({ codec: "h264", production: true, stack: true });
-    const refused = await buildCamera({ codec: "h265", production: true, stack: true,
+    const native = await buildCamera({ codec: "h265", production: true, stack: "stand-in" });
+    const legacy = await buildCamera({ codec: "h264", production: true, stack: "stand-in" });
+    const refused = await buildCamera({ codec: "h265", production: true, stack: "stand-in",
       withTier: (tier) => { tier.refusal = new Error("The invented description was refused."); } });
 
     assert.equal(native.camera.usesTierStack, true, "the vacuity guard: the first camera stands on the stack");
@@ -561,7 +571,7 @@ describe("a camera on a host carrying the stack", () => {
   test("a camera read as single-tier at setup registers its RTSP information topic there, ahead of any derivation that yields, and keeps it where that derivation " +
     "holds the multi-tier camera stack", async () => {
 
-    const built = await buildCamera({ channels: [], codec: "h264", production: true, stack: true });
+    const built = await buildCamera({ channels: [], codec: "h264", production: true, stack: "stand-in" });
 
     assert.equal(built.factory.productionDelegates.length, 0, "the vacuity guard: no derivation yielded, and the camera stands on no delegate");
     assert.equal(rtspGets(built), 1, "its setup registered the topic");
@@ -576,7 +586,7 @@ describe("a camera on a host carrying the stack", () => {
   test("a camera that qualifies for the multi-tier camera stack at setup and stops qualifying before a derivation yields registers its RTSP information topic as " +
     "that derivation holds the single-tier camera stack", async () => {
 
-    const built = await buildCamera({ channels: [], codec: "h265", production: true, stack: true });
+    const built = await buildCamera({ channels: [], codec: "h265", production: true, stack: "stand-in" });
 
     assert.equal(built.factory.productionDelegates.length, 0, "the vacuity guard: no derivation yielded, and the camera stands on no delegate");
     assert.equal(rtspGets(built), 0, "its setup registered no topic");
@@ -589,66 +599,177 @@ describe("a camera on a host carrying the stack", () => {
     assert.equal(rtspGets(built), 1, "and registers the topic");
   });
 
-  // Each option takes a value of its own that is not its default, which makes a list or a recorded quality read from the wrong option move the sensor.
-  test("the offered, always-on and recorded qualities a camera's options select reach the sensor its controller is built with", async () => {
+  /* Each option takes a value of its own that is not its default, which makes a list read from the wrong option move the sensor or the tiers the recording option
+   * names. The timeshift list names Medium, which the available list leaves out: the camera joins it into the qualities it makes available, which offers Medium and
+   * makes it the best channel available, kept running, buffered and served, beside Low recorded on demand. A retired recording quality beside them reads nothing.
+   */
+  test("the available and timeshift qualities a camera's options select reach its hint joined, and the sensor and the recording option its controller is built with",
+    async () => {
 
-    const { camera, tier } = await buildCamera({ codec: "h265", production: true, stack: true,
-      userOptions: [ "Enable.Video.Stream.Available=High,Low", "Enable.Video.Stream.AlwaysOn=Low", "Enable.Video.HKSV.Recording.Quality=Medium" ] });
-    const sensor = tierController(camera).options?.cameraCapabilities.videoSensors[0];
+      const { camera, tier } = await buildCamera({ codec: "h265", production: true, stack: "stand-in",
+        userOptions: [ "Enable.Video.Stream.Available=Low", "Enable.Video.Stream.Timeshift=Medium", "Enable.Video.HKSV.Recording.Quality=High" ] });
+      const capabilities = tierController(camera).options?.cameraCapabilities;
+      const sensor = capabilities?.videoSensors[0];
 
-    assert.ok(tier && sensor, "the vacuity guard: the camera's controller was built with a video sensor");
-    assert.deepEqual(camera.hints.tierSelection, { alwaysOn: ["LOW"], available: [ "HIGH", "LOW" ], recorded: "MEDIUM" }, "the camera reads each option");
+      assert.ok(tier && sensor, "the vacuity guard: the camera's controller was built with a video sensor");
+      assert.deepEqual(camera.hints.tierSelection, { available: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"] },
+        "the camera reads each option, the timeshifted Medium joined into the available qualities in the tier table's order");
 
-    const { HIGH, LOW, MEDIUM } = tier.hap.CameraVideoQuality;
+      const { LOW, MEDIUM } = tier.hap.CameraVideoQuality;
 
-    assert.deepEqual(sensor.tiers.map(({ id, keepRunning, quality, recorded }) => ({ id, keepRunning, quality, recorded })), [
+      assert.deepEqual(sensor.tiers.map(({ id, keepRunning, quality }) => ({ id, keepRunning, quality })), [
 
-      { id: 0, keepRunning: undefined, quality: HIGH, recorded: undefined },
-      { id: 1, keepRunning: true, quality: MEDIUM, recorded: true },
-      { id: 2, keepRunning: true, quality: LOW, recorded: undefined }
-    ], "High and Low are offered, Medium is recorded, and Low is kept running beside it");
+        { id: 1, keepRunning: true, quality: MEDIUM },
+        { id: 2, keepRunning: undefined, quality: LOW }
+      ], "Medium and Low are offered, High is not, and Medium alone is kept running");
+      assert.ok((capabilities.recording !== undefined) && (capabilities.recording !== false), "the vacuity guard: the controller was built with recording options");
+
+      const { shouldRecord, ...recording } = capabilities.recording;
+
+      assert.equal(typeof shouldRecord, "function", "the recording option carries the camera's recording switch");
+      assert.deepEqual(recording, { prebuffer: PROTECT_HKSV_PREBUFFER, sensorUUID: sensor.uuid, tiers: [ { id: 1 }, { id: 2, onDemand: true } ] },
+        "and names Medium, the best available, buffered with the prebuffer, and Low on demand");
+      assert.equal(sensor.tiers.some((entry) => "recorded" in entry), false, "and no tier carries a recorded mark");
+    });
+
+  /* Each option is scoped to the doorbell alone, which its package camera reads through its doorbell's scope, as it reads every option. The package camera buffers
+   * its channel exactly where its doorbell buffers a channel it records, which makes both state a prebuffer exactly where the doorbell's timeshift list names a
+   * channel it offers, whichever channel that is: a list that leaves out the doorbell's best available channel, an available list the timeshift list fills out, and a
+   * doorbell whose Medium channel is disabled, which leaves Low the best channel it has available where its options make Medium and Low available.
+   */
+  test("the timeshift option reaches the camera's hint and its controller's recording option, and a doorbell's package camera follows its doorbell", async () => {
+
+    const withoutMedium = RTSP_CHANNELS.map((channel) => ({ ...channel, enabled: channel.name !== "Medium" }));
+    const cases: { buffers: boolean; channels?: ProtectCameraChannelConfig[]; label: string; timeshift: Nullable<string[]>; userOptions: string[] }[] = [
+
+      { buffers: false, label: "the option off", timeshift: null, userOptions: [] },
+      { buffers: true, label: "every quality", timeshift: [ "HIGH", "MEDIUM", "LOW" ], userOptions: ["Enable.Video.Stream.Timeshift.0A0B0C000001"] },
+      { buffers: true, label: "High alone", timeshift: ["HIGH"], userOptions: ["Enable.Video.Stream.Timeshift.0A0B0C000001=High"] },
+      { buffers: true, label: "Low alone", timeshift: ["LOW"], userOptions: ["Enable.Video.Stream.Timeshift.0A0B0C000001=Low"] },
+      { buffers: false, label: "an emptied list", timeshift: [], userOptions: ["Enable.Video.Stream.Timeshift.0A0B0C000001="] },
+      { buffers: true, label: "Low available and listed", timeshift: ["LOW"],
+        userOptions: [ "Enable.Video.Stream.Available.0A0B0C000001=Low", "Enable.Video.Stream.Timeshift.0A0B0C000001=Low" ] },
+      { buffers: true, label: "High listed with Low alone available", timeshift: ["HIGH"],
+        userOptions: [ "Enable.Video.Stream.Available.0A0B0C000001=Low", "Enable.Video.Stream.Timeshift.0A0B0C000001=High" ] },
+      { buffers: true, channels: [ ...withoutMedium, PACKAGE_CHANNEL ], label: "Low listed with Medium available on a doorbell whose Medium is disabled",
+        timeshift: ["LOW"], userOptions: [ "Enable.Video.Stream.Available.0A0B0C000001=Medium", "Enable.Video.Stream.Timeshift.0A0B0C000001=Low" ] }
+    ];
+
+    for(const { buffers, channels, label, timeshift, userOptions } of cases) {
+
+      // eslint-disable-next-line no-await-in-loop -- Each doorbell is its own case.
+      const { camera } = await buildCamera({ channels: channels ?? [ ...RTSP_CHANNELS, PACKAGE_CHANNEL ], codec: "h265",
+        featureFlags: { hasPackageCamera: true, isDoorbell: true }, production: true, stack: "stand-in", userOptions });
+      const { packageCamera } = camera;
+
+      assert.ok(packageCamera, label + ": the doorbell composed its package camera");
+      assert.deepEqual(packageCamera.hints.tierSelection, camera.hints.tierSelection, label + ": the package camera reads its doorbell's selection");
+
+      for(const [ owner, host ] of [ [ "the doorbell", camera ], [ "its package camera", packageCamera ] ] as const) {
+
+        const recording = tierController(host).options?.cameraCapabilities.recording;
+
+        assert.deepEqual(host.hints.tierSelection.timeshift, timeshift, label + ": " + owner + " reads the option");
+        assert.ok((recording !== undefined) && (recording !== false), label + ": the vacuity guard: " + owner + "'s controller was built with recording options");
+        assert.equal(recording.prebuffer, buffers ? PROTECT_HKSV_PREBUFFER : undefined,
+          label + ": and " + owner + "'s controller " + (buffers ? "buffers a tier with the prebuffer" : "records every tier on demand"));
+      }
+
+      const packageRecording = tierController(packageCamera).options?.cameraCapabilities.recording;
+
+      assert.deepEqual((packageRecording === false) ? undefined : packageRecording?.tiers, [buffers ? { id: 3 } : { id: 3, onDemand: true }],
+        label + ": the package camera's one tier is buffered exactly where its doorbell buffers one");
+    }
   });
 
   // The debug option turns the camera's debug lines on, and the camera's logger writes a debug line it lets through at warn.
-  test("the establishment's debug line names the offered channels alone and the recorded one", async () => {
+  test("the establishment's debug line names the offered channels alone and the recorded ones", async () => {
 
-    const { logEntries } = await buildCamera({ codec: "h265", production: true, stack: true, userOptions: [ "Enable.Log.Debug", "Enable.Video.Stream.Available=Low" ] });
+    const { logEntries } = await buildCamera({ codec: "h265", production: true, stack: "stand-in",
+      userOptions: [ "Enable.Log.Debug", "Enable.Video.Stream.Available=High,Low" ] });
 
     assert.equal(logCount(logEntries, "warn", "Using HAP-NodeJS's multi-tier camera stack for this camera, streaming from 1920x1080@30fps (High), " +
-      "640x360@15fps (Low) and recording from 1920x1080@30fps (High) [HEVC]."), 1, "Medium is not named, and High is named as the recorded channel");
+      "640x360@15fps (Low) and recording from 1920x1080@30fps (High), 640x360@15fps (Low) [HEVC]."), 1,
+    "Medium is not named, and High and Low are each named as a recorded channel");
   });
 
-  test("each native streaming quality list is told at info where it departs from its default, as is the recording quality, and nothing is told at the " +
-    "defaults", async () => {
+  /* The offered list's line is written where the qualities the camera makes available, the timeshift list's among them, leave any out, and the timeshift line
+   * wherever any channel is kept running. No line names a channel HomeKit Secure Video records, which a retired recording quality leaves as it is.
+   */
+  test("each native streaming quality list is told at info where it departs from its default, and nothing is told at the defaults", async () => {
 
-    const cases: { keep: number; label: string; offer: number; record?: string; userOptions: string[] }[] = [
+    const cases: { label: string; lines: string[]; userOptions: string[] }[] = [
 
-      { keep: 0, label: "the defaults", offer: 0, userOptions: [] },
-      { keep: 0, label: "a narrowed offered list", offer: 1, userOptions: ["Enable.Video.Stream.Available=Low"] },
-      { keep: 1, label: "an always-on list", offer: 0, userOptions: ["Enable.Video.Stream.AlwaysOn=Low"] },
-      { keep: 0, label: "a recording quality of its own", offer: 0, record: "Medium", userOptions: ["Enable.Video.HKSV.Recording.Quality=Medium"] },
-      { keep: 0, label: "the recording quality option off", offer: 0, record: "High", userOptions: ["Disable.Video.HKSV.Recording.Quality"] }
+      { label: "the defaults", lines: [], userOptions: [] },
+      { label: "a narrowed offered list", lines: ["Native streaming is configured to offer only: High, Low."], userOptions: ["Enable.Video.Stream.Available=High,Low"] },
+      { label: "a timeshift list", lines: ["Native streaming is configured to timeshift: High, Low."], userOptions: ["Enable.Video.Stream.Timeshift=High,Low"] },
+      { label: "a narrowed offered list the timeshift list fills out", lines: ["Native streaming is configured to timeshift: Medium."],
+        userOptions: [ "Enable.Video.Stream.Available=High,Low", "Enable.Video.Stream.Timeshift=Medium" ] },
+      { label: "a narrowed offered list beside a timeshift list", lines: [ "Native streaming is configured to offer only: Medium, Low.",
+        "Native streaming is configured to timeshift: Low." ], userOptions: [ "Enable.Video.Stream.Available=Medium", "Enable.Video.Stream.Timeshift=Low" ] },
+      { label: "a retired recording quality", lines: [], userOptions: ["Enable.Video.HKSV.Recording.Quality=Medium"] }
     ];
 
-    for(const { keep, label, offer, record, userOptions } of cases) {
+    for(const { label, lines, userOptions } of cases) {
 
       // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
-      const { camera, logEntries } = await buildCamera({ codec: "h265", production: true, stack: true, userOptions });
+      const { camera, logEntries } = await buildCamera({ codec: "h265", production: true, stack: "stand-in", userOptions });
 
       assert.equal(camera.usesTierStack, true, label + ": the vacuity guard: the camera stands on the stack");
-      assert.equal(logCount(logEntries, "info", "Native streaming is configured to offer only: High, Low."), offer, label + ": the offered channels");
-      assert.equal(logCount(logEntries, "info", "Native streaming is configured to keep running: High, Low."), keep, label + ": the channels kept running");
-      assert.equal(logCount(logEntries, "info", "Native streaming is configured"), offer + keep, label + ": and no other such line");
-      assert.equal(logCount(logEntries, "info", "HomeKit Secure Video is configured to record from: " + (record ?? "High") + "."), record ? 1 : 0,
-        label + ": the channel it records from");
-      assert.equal(logCount(logEntries, "info", "HomeKit Secure Video is configured to record from"), record ? 1 : 0, label + ": and no other such line");
+      assert.deepEqual(logEntries.filter(({ level }) => level === "info").map((entry) => formatLogEntry(entry))
+        .filter((line) => line.includes("Native streaming is configured")).map((line) => line.slice(line.indexOf("Native streaming"))), lines, label + ": the lines");
+      assert.equal(logCount(logEntries, "info", "HomeKit Secure Video is configured to record from"), 0, label + ": and no line names a recorded channel");
+    }
+  });
+
+  /* The timeshift line names the channels that feed a timeshift buffer, in rank order, and is written wherever any channel does, since by default none does. A list
+   * that keeps nothing running writes nothing, as the option off does, and so does one naming only a quality the camera has no channel for. A quality the timeshift
+   * list names is always available, which offers and keeps it though the available list leaves it out. A camera with no channel enabled describes a sensor with no
+   * tier, which the stack refuses as HAP-NodeJS does, and the camera falls back to the single-tier camera stack, which writes no timeshift line.
+   */
+  test("the timeshift line names the channels kept running wherever any is, and nothing is told where none is", async () => {
+
+    const withoutMedium = RTSP_CHANNELS.filter((channel) => channel.name !== "Medium");
+    const disabled = RTSP_CHANNELS.map((channel) => ({ ...channel, enabled: false }));
+    const cases: { channels?: ProtectCameraChannelConfig[]; fallsBack?: true; label: string; line: Nullable<string>; userOptions: string[] }[] = [
+
+      { label: "the option off", line: null, userOptions: [] },
+      { channels: disabled, fallsBack: true, label: "the option off with every channel disabled", line: null, userOptions: [] },
+      { channels: disabled, fallsBack: true, label: "an emptied list with every channel disabled", line: null, userOptions: ["Enable.Video.Stream.Timeshift="] },
+      { label: "every quality", line: "Native streaming is configured to timeshift: High, Medium, Low.", userOptions: ["Enable.Video.Stream.Timeshift"] },
+      { label: "Low and High listed out of rank order", line: "Native streaming is configured to timeshift: High, Low.",
+        userOptions: ["Enable.Video.Stream.Timeshift=Low,High"] },
+      { label: "Low alone, High recorded on demand", line: "Native streaming is configured to timeshift: Low.", userOptions: ["Enable.Video.Stream.Timeshift=Low"] },
+      { label: "High alone, the best channel", line: "Native streaming is configured to timeshift: High.", userOptions: ["Enable.Video.Stream.Timeshift=High"] },
+      { label: "Medium alone", line: "Native streaming is configured to timeshift: Medium.", userOptions: ["Enable.Video.Stream.Timeshift=Medium"] },
+      { label: "an emptied list", line: null, userOptions: ["Enable.Video.Stream.Timeshift="] },
+      { label: "a listed quality the available list leaves out", line: "Native streaming is configured to timeshift: Medium.",
+        userOptions: [ "Enable.Video.Stream.Available=High", "Enable.Video.Stream.Timeshift=Medium" ] },
+      { channels: withoutMedium, label: "a listed quality the camera has no channel for", line: null, userOptions: ["Enable.Video.Stream.Timeshift=Medium"] }
+    ];
+
+    for(const { channels, fallsBack = false, label, line, userOptions } of cases) {
+
+      // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
+      const { camera, logEntries } = await buildCamera({ channels, codec: "h265", production: true, stack: "stand-in", userOptions });
+
+      assert.equal(camera.usesTierStack, !fallsBack, label + (fallsBack ? ": the camera falls back to the single-tier camera stack" :
+        ": the vacuity guard: the camera stands on the stack"));
+      assert.equal(logCount(logEntries, "warn", "Unable to set this camera up with the modern iOS 27 HomeKit camera support"), fallsBack ? 1 : 0,
+        label + ": the stack refuses a sensor with no tier alone");
+      assert.equal(logCount(logEntries, "info", "Native streaming is configured to timeshift"), (line === null) ? 0 : 1, label + ": one timeshift line or none");
+
+      if(line !== null) {
+
+        assert.equal(logCount(logEntries, "info", line), 1, label + ": the timeshift line");
+      }
     }
   });
 
   test("the RTSP-debug option serves no camera holding the tier decision, which draws its livestream from the controller", async () => {
 
     const livestreamProcessFactory = new TestLivestreamProcessFactory();
-    const { camera, projection } = await buildCamera({ codec: "h265", livestreamProcessFactory, stack: true,
+    const { camera, projection } = await buildCamera({ codec: "h265", livestreamProcessFactory, stack: "stand-in",
       userOptions: ["Enable.Debug.Video.Timeshift.UseRtsp"] });
     const channel = RTSP_CHANNELS[0];
 
@@ -663,23 +784,52 @@ describe("a camera on a host carrying the stack", () => {
     await subscription[Symbol.asyncDispose]();
   });
 
+  // A snapshot's livestream carries no buffer mark, so the RTSP-debug option never serves it: on a channel with RTSP on, a camera on the single-tier camera stack
+  // hands it the controller's pooled livestream and builds no RTSP-debug process, where a request marked bufferBacked on the same channel takes the RTSP-debug feed.
+  test("the RTSP-debug option serves a single-tier camera's buffer-backed requests and never a snapshot's livestream, which the controller's livestream serves",
+    async () => {
+
+      const livestreamProcessFactory = new TestLivestreamProcessFactory();
+      const { camera, projection } = await buildCamera({ codec: "h264", livestreamProcessFactory, production: true, stack: "none",
+        userOptions: ["Enable.Debug.Video.Timeshift.UseRtsp"] });
+      const snapshot = camera.stream?.snapshotLivestream();
+
+      assert.ok(camera.stream instanceof ProtectStreamingDelegate, "the vacuity guard: the camera stands on the single-tier camera stack's delegate");
+      assert.ok(snapshot, "which names a snapshot's livestream");
+      assert.equal(snapshot.channelProfile.channel.isRtspEnabled, true, "on a channel the RTSP-debug feed can dial");
+
+      const processes = livestreamProcessFactory.createCalls.length;
+      const pooled = projection.livestreamCalls.length;
+      const subscription = camera.livestream(snapshot.channelProfile, snapshot.options);
+
+      assert.equal(livestreamProcessFactory.createCalls.length, processes, "the snapshot's livestream builds no RTSP-debug process");
+      assert.equal(projection.livestreamCalls.length, pooled + 1, "and the controller's pooled livestream serves it");
+
+      const buffered = camera.livestream(snapshot.channelProfile, { ...snapshot.options, bufferBacked: true });
+
+      assert.equal(livestreamProcessFactory.createCalls.length, processes + 1, "a request marked bufferBacked on the same channel takes the RTSP-debug feed");
+
+      await subscription[Symbol.asyncDispose]();
+      await buffered[Symbol.asyncDispose]();
+    });
+
   /* A camera's removal shuts its delegate down, which states the camera away and ends the recording in flight, and then removes its controller, whose factory reset
    * turns recording off after the shutdown.
    */
   test("a camera with recording on that is removed during a recording writes the disabled line once and no error", async () => {
 
-    const { camera, logEntries } = await buildCamera({ codec: "h265", production: true, stack: true });
+    const { camera, logEntries } = await buildCamera({ codec: "h265", production: true, stack: "stand-in" });
     const control = tierController(camera);
 
     // HomeKit turns recording on, which the stack reports through its controller, and a hub starts a recording.
     control.recordingAllowed = true;
     control.changeOperatingMode({ field: "recordingActive", reason: "write", value: true });
-    control.startRecording({ streamId: 1, tierId: 0 });
+    control.startRecording({ streamId: 1 });
     camera.cleanup();
     await settle();
 
     assert.equal(control.removed, true, "the vacuity guard: the removal reached the stack's controller");
-    assert.equal(logCount(logEntries, "info", "Disabling HomeKit Secure Video event recording."), 1, "the disabled line is written once");
+    assert.equal(logCount(logEntries, "info", "HKSV: HomeKit turned off event recording for this camera."), 1, "the disabled line is written once");
     assert.equal(logEntries.filter(({ level }) => level === "error").length, 0, "and nothing at error");
   });
 });
@@ -690,7 +840,7 @@ describe("a camera on the stack whose adoption moves", () => {
     async () => {
 
       const { camera, id, store } = await buildCamera({ channels: [ ...RTSP_CHANNELS, PACKAGE_CHANNEL ], codec: "h265",
-        featureFlags: { hasPackageCamera: true, isDoorbell: true }, production: true, stack: true });
+        featureFlags: { hasPackageCamera: true, isDoorbell: true }, production: true, stack: "stand-in" });
       const packageCamera = camera.packageCamera;
 
       assert.ok(packageCamera, "the doorbell composed its package camera");
@@ -713,7 +863,7 @@ describe("a camera on the stack whose adoption moves", () => {
 
   test("a camera whose record has gone reads away at the membership note without throwing", async () => {
 
-    const { camera, id, store } = await buildCamera({ codec: "h265", production: true, stack: true });
+    const { camera, id, store } = await buildCamera({ codec: "h265", production: true, stack: "stand-in" });
     const control = tierController(camera);
 
     store.removeCameraRecord(id);
@@ -738,7 +888,7 @@ describe("a camera's status light and night vision on the stack", () => {
         assert.ok(config, "the store holds the camera's record");
         store.pushCameraPatch(id, { ledSettings: { ...config.ledSettings, isEnabled: true } });
         accessory.addService(Service.CameraOperatingMode, "Invented Camera");
-      }, stack: true });
+      }, stack: "stand-in" });
     const service = built.camera.accessory.getService(Service.CameraOperatingMode);
 
     assert.ok(service, "the camera carries an operating-mode service");
@@ -830,7 +980,7 @@ describe("a doorbell's package camera and its status light", () => {
    * builds no services, the operating-mode service stands on the doorbell's accessory and on its package camera's the way a restart restores each from the accessory
    * cache, the package camera's carrying the status light where a row says an earlier run left one there. On a released host HAP-NodeJS's own controllers build them.
    */
-  async function buildDoorbell(options: { packageCarriesStatusLight?: boolean; stack: boolean; userOptions?: string[]; withTier?: (tier: TestTierHost) => void }):
+  async function buildDoorbell(options: { packageCarriesStatusLight?: boolean; stack: HostStack; userOptions?: string[]; withTier?: (tier: TestTierHost) => void }):
   Promise<BuiltCamera & { packageCamera: ProtectCameraPackage }> {
 
     const built = await buildCamera({ channels: [ ...RTSP_CHANNELS, PACKAGE_CHANNEL ], codec: "h265",
@@ -842,7 +992,7 @@ describe("a doorbell's package camera and its status light", () => {
         assert.ok(config, "the store holds the doorbell's record");
         store.pushCameraPatch(id, { ledSettings: { ...config.ledSettings, isEnabled: true } });
 
-        if(!options.stack) {
+        if(options.stack !== "stand-in") {
 
           return;
         }
@@ -892,7 +1042,7 @@ describe("a doorbell's package camera and its status light", () => {
   test("with the doorbell's status light option on, the package camera's operating-mode service carries the status light, reading the light, and no night vision",
     async () => {
 
-      const { camera, packageCamera, projection } = await buildDoorbell({ stack: true });
+      const { camera, packageCamera, projection } = await buildDoorbell({ stack: "stand-in" });
       const packageService = operatingModeOf(packageCamera);
 
       assert.equal(packageCamera.usesTierStack, true, "the package camera holds the tier decision");
@@ -910,7 +1060,7 @@ describe("a doorbell's package camera and its status light", () => {
 
   test("a change of the record's status light settings moves the doorbell's status light and the package camera's together", async () => {
 
-    const { camera, id, packageCamera, store } = await buildDoorbell({ stack: true });
+    const { camera, id, packageCamera, store } = await buildDoorbell({ stack: "stand-in" });
     const config = store.snapshot().cameras.get(id);
     const statusLights = (): (boolean | undefined)[] => [ details(operatingModeOf(camera)).statusLight, details(operatingModeOf(packageCamera)).statusLight ];
 
@@ -930,7 +1080,7 @@ describe("a doorbell's package camera and its status light", () => {
 
   test("a write on the package camera's status light commands the shared light with the written value, and a refused command puts the light's state back", async () => {
 
-    const { packageCamera, projection } = await buildDoorbell({ stack: true });
+    const { packageCamera, projection } = await buildDoorbell({ stack: "stand-in" });
     const control = tierController(packageCamera);
 
     assert.equal(details(operatingModeOf(packageCamera)).statusLight, true, "the package camera carries the status light, reading the light on");
@@ -955,7 +1105,7 @@ describe("a doorbell's package camera and its status light", () => {
   test("the package camera's status light refuses a write while its controller reads lost, storing and commanding nothing, and takes one while it is available, " +
     "which commands the shared light once as the stack reports it", async () => {
 
-    const { nvr, packageCamera, projection } = await buildDoorbell({ stack: true });
+    const { nvr, packageCamera, projection } = await buildDoorbell({ stack: "stand-in" });
     const indicator = operatingModeOf(packageCamera).getCharacteristic(Characteristic.CameraOperatingModeIndicator);
 
     nvr.client.connection.isLost = true;
@@ -976,7 +1126,7 @@ describe("a doorbell's package camera and its status light", () => {
 
   test("with the doorbell's status light option off, neither camera carries the status light and a write on the package camera commands nothing", async () => {
 
-    const { camera, packageCamera, projection } = await buildDoorbell({ stack: true, userOptions: ["Disable.Device.StatusLed"] });
+    const { camera, packageCamera, projection } = await buildDoorbell({ stack: "stand-in", userOptions: ["Disable.Device.StatusLed"] });
 
     assert.equal(details(operatingModeOf(packageCamera)).statusLight, undefined, "the package camera carries no status light");
     assert.equal(details(operatingModeOf(camera)).statusLight, undefined, "and neither does the doorbell");
@@ -989,7 +1139,7 @@ describe("a doorbell's package camera and its status light", () => {
 
   test("a package camera that falls back to the single-tier camera stack sheds the status light an earlier run left on its operating-mode service", async () => {
 
-    const { packageCamera } = await buildDoorbell({ packageCarriesStatusLight: true, stack: true,
+    const { packageCamera } = await buildDoorbell({ packageCarriesStatusLight: true, stack: "stand-in",
       withTier: (tier) => { tier.refusal = new Error("The invented description was refused."); } });
 
     assert.equal(packageCamera.usesTierStack, false, "the package camera fell back to the single-tier camera stack");
@@ -999,7 +1149,7 @@ describe("a doorbell's package camera and its status light", () => {
   test("on a released host the package camera's operating-mode service carries no status light and no night vision, a status light change standing none there, " +
     "and the doorbell's carries both", async () => {
 
-    const { camera, id, packageCamera, store } = await buildDoorbell({ stack: false });
+    const { camera, id, packageCamera, store } = await buildDoorbell({ stack: "none" });
     const config = store.snapshot().cameras.get(id);
 
     assert.ok(config, "the store holds the doorbell's record");
@@ -1015,16 +1165,16 @@ describe("a doorbell's package camera and its status light", () => {
   });
 });
 
-/* The local run loads a HAP-NodeJS that carries the multi-tier camera stack, on which the released-host path builds a real camera with the stack's real controller.
- * These rows read what HAP-NodeJS itself stands on the accessory. CI's released HAP-NodeJS carries no stack, and the rows skip there.
+/* The local run loads a HAP-NodeJS that carries the multi-tier camera stack, on which each row builds a real camera over that HAP-NodeJS with the stack's real
+ * controller. These rows read what HAP-NodeJS itself stands on the accessory. CI's released HAP-NodeJS carries no stack, and the rows skip there.
  */
 describe("a camera on HAP-NodeJS's own multi-tier camera stack", () => {
 
   test("a camera with a speaker and two-way audio on stands a Speaker on its accessory, and one without a speaker stands none", { skip: REAL_TIER_STACK_SKIP },
     async () => {
 
-      const talking = await buildCamera({ codec: "h265", featureFlags: { hasSpeaker: true }, production: true, stack: false });
-      const silent = await buildCamera({ codec: "h265", production: true, stack: false });
+      const talking = await buildCamera({ codec: "h265", featureFlags: { hasSpeaker: true }, production: true, stack: "installed" });
+      const silent = await buildCamera({ codec: "h265", production: true, stack: "installed" });
 
       assert.deepEqual([ talking.camera.usesTierStack, silent.camera.usesTierStack ], [ true, true ], "the vacuity guard: both cameras stand on the stack");
       assert.ok(talking.camera.accessory.getService(Service.Speaker), "the camera with a speaker stands a Speaker");
@@ -1039,7 +1189,7 @@ describe("a camera on HAP-NodeJS's own multi-tier camera stack", () => {
       const label = userOptions.length ? "with the option off" : "with the option on";
 
       // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
-      const { camera, nvr } = await buildCamera({ codec: "h265", featureFlags: { hasLedStatus: true }, production: true, stack: false, userOptions });
+      const { camera, nvr } = await buildCamera({ codec: "h265", featureFlags: { hasLedStatus: true }, production: true, stack: "installed", userOptions });
       const global = camera.accessory.getService(Service.CameraGlobalOperatingMode);
 
       assert.ok(camera.usesTierStack && global, label + ": the vacuity guard: the camera stands on the stack, whose controller stood the camera-wide service");
@@ -1062,24 +1212,26 @@ describe("a camera on HAP-NodeJS's own multi-tier camera stack", () => {
     }
   });
 
-  test("HAP-NodeJS builds a sensor offering only the recorded quality, one recording Medium with every quality offered, and one keeping every quality running",
-    { skip: REAL_TIER_STACK_SKIP }, async () => {
+  test("HAP-NodeJS builds a sensor at the defaults, one offering the best channel alone with nothing available, one serving Medium as the best available, one " +
+    "serving Low alone timeshifted, and one keeping every quality running", { skip: REAL_TIER_STACK_SKIP }, async () => {
 
-      const cases: { label: string; userOptions: string[] }[] = [
+    const cases: { label: string; userOptions: string[] }[] = [
 
-        { label: "only the recorded quality offered", userOptions: ["Disable.Video.Stream.Available"] },
-        { label: "Medium recorded with every quality offered", userOptions: ["Enable.Video.HKSV.Recording.Quality=Medium"] },
-        { label: "every quality always on", userOptions: ["Enable.Video.Stream.AlwaysOn"] }
-      ];
+      { label: "the defaults, recording every tier on demand", userOptions: [] },
+      { label: "nothing available, the best channel offered alone", userOptions: ["Disable.Video.Stream.Available"] },
+      { label: "Medium the best available and kept running", userOptions: [ "Enable.Video.Stream.Available=Medium,Low", "Enable.Video.Stream.Timeshift=Medium" ] },
+      { label: "Low alone timeshifted, buffered and served beside High and Medium on demand", userOptions: ["Enable.Video.Stream.Timeshift=Low"] },
+      { label: "every quality timeshifted", userOptions: ["Enable.Video.Stream.Timeshift"] }
+    ];
 
-      for(const { label, userOptions } of cases) {
+    for(const { label, userOptions } of cases) {
 
-        // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
-        const { camera, factory, logEntries } = await buildCamera({ codec: "h265", production: true, stack: false, userOptions });
+      // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
+      const { camera, factory, logEntries } = await buildCamera({ codec: "h265", production: true, stack: "installed", userOptions });
 
-        assert.equal(camera.usesTierStack, true, label + ": the camera stands on the stack");
-        assert.ok(factory.productionDelegates[0] instanceof ProtectTierDelegate, label + ": on the tier delegate");
-        assert.equal(logCount(logEntries, "warn", "modern iOS 27"), 0, label + ": with no refusal");
-      }
-    });
+      assert.equal(camera.usesTierStack, true, label + ": the camera stands on the stack");
+      assert.ok(factory.productionDelegates[0] instanceof ProtectTierDelegate, label + ": on the tier delegate");
+      assert.equal(logCount(logEntries, "warn", "modern iOS 27"), 0, label + ": with no refusal");
+    }
+  });
 });

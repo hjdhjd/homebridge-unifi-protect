@@ -52,8 +52,7 @@ function makeRecordingConfig(): CameraRecordingConfiguration {
 }
 
 // The arranged supervisor and its consuming delegate, plus the handles a test asserts against: logEntries captures the narration, host exposes the recorded call logs
-// and the reachability knob, nvr is the controller double whose settable phase and observed-reboot timestamp together drive the expected-vs-organic deferred/resolution
-// log gating.
+// and the reachability knob, nvr is the controller double whose connection levers decide whether a deferral is the controller's or the camera's.
 interface SupervisorArrange {
 
   delegate: ProtectRecordingDelegate;
@@ -63,9 +62,22 @@ interface SupervisorArrange {
   supervisor: ProtectTimeshiftSupervisor;
 }
 
+// The mark of the HKSV acknowledgment, which names the recorded channel in brackets ahead of the size of its event footage. The other HKSV lines written at info, the
+// resume and the disable among them, carry no such mark, which makes a count of it a count of acknowledgments alone.
+const ACKNOWLEDGED = "], event footage at ";
+
+// Move the camera's own connection as its record reports it, and its reachability with it: offline while its controller stands leaves it unreachable, and online
+// brings it back. The deferral's cause reads the record and the controller, so a row moves the record rather than reachability alone.
+function setCameraOnline(host: TestCameraHost, online: boolean): void {
+
+  host.isOnline = online;
+  host.isReachable = online;
+}
+
 // Arrange a supervisor+delegate pair whose success-path dependencies (stream, channel selector, segment-yielding buffer fill, recording configuration) are wired, but
 // which is NOT yet armed and starts with the camera OFFLINE. This lets the deferred/resolution tests own the ordering: enable while offline to open a deferral episode,
-// then bring the camera online and reconcile to drive the successful-start resolution. The caller flips host.isReachable and nvr.phase to steer the gating.
+// then bring the camera online and reconcile to drive the successful-start resolution. The caller moves the camera's record and the controller's connection to steer
+// the cause the deferral is told by.
 function arrangeDeferralDelegate(): SupervisorArrange {
 
   const { controller, host, logEntries, nvr } = makeTestCameraHost();
@@ -80,7 +92,7 @@ function arrangeDeferralDelegate(): SupervisorArrange {
   host.livestreamMediaSegments = Math.ceil(PROTECT_TIMESHIFT_BUFFER_MAXDURATION / PROTECT_SEGMENT_RESOLUTION) + 10;
 
   // Begin offline: enabling recording here opens the deferral episode the reconcile head logs and the resolution later closes.
-  host.isReachable = false;
+  setCameraOnline(host, false);
 
   const supervisor = new ProtectTimeshiftSupervisor(host);
   const delegate = new ProtectRecordingDelegate(host, supervisor);
@@ -127,75 +139,178 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
     }
   }
 
-  // Deferred while ORGANIC. A camera goes offline (isReachable false) at the running phase while HomeKit asks us to record: the reconcile head logs the deferral at
-  // WARN - a genuine "we wanted to record but cannot" signal for a single camera unexpectedly in trouble. We assert BOTH the present level (warn === 1) AND the absent
-  // level (debug === 0) so a level flip fails the test.
-  test("logs the deferred-offline notice at warn during an organic single-camera offline", async () => {
+  // Paused for the CAMERA. A camera goes offline while its controller is reachable and HomeKit asks us to record: the reconcile head pauses the event footage at WARN
+  // in the camera's words - a genuine "HomeKit wants footage but cannot have it" signal for a single camera in trouble. We assert BOTH the present level (warn === 1)
+  // AND the absent level (debug === 0) so a level flip fails the test.
+  test("pauses event footage at warn in the camera's words when the camera goes offline while its controller is reachable", async () => {
 
     const { delegate, logEntries } = arrangeDeferralDelegate();
 
-    // The phase is the default organic "running"; arming while offline opens the deferral episode and the reconcile head logs it.
+    // Arming while the camera is offline opens the deferral episode and the reconcile head logs it.
     delegate.updateRecordingActive(true);
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 1, "an organic deferral logs at warn");
-    assert.equal(logCount(logEntries, "debug", "deferred until the camera is online"), 0, "an organic deferral does not log at debug");
+    assert.equal(logCount(logEntries, "warn", "unavailable until the camera is back online"), 1, "a camera's pause logs at warn");
+    assert.equal(logCount(logEntries, "debug", "unavailable until the camera is back online"), 0, "a camera's pause does not log at debug");
   });
 
-  // Deferred while EXPECTED, through the induced half. The same offline deferral, but the controller is rebooting because we asked it to: the reconcile head drops the
-  // deferral to DEBUG, since the controller-level "rebooting..." narration already covers the disruption. Both-level assertion proves the gate flipped, not merely that
-  // one line is present.
-  test("quiets the deferred-offline notice to debug during an induced controller reboot", async () => {
+  // Paused for the CONTROLLER. The same deferral, but the controller is out of reach, lost or rebooting: the controller tells that once for every camera, so the
+  // camera's own pause drops to DEBUG in the controller's words, whether the controller expected the outage or not. Both-level assertion proves the cause decided it.
+  for(const lever of [ "isLost", "isRebooting" ] as const) {
 
-    const { delegate, logEntries, nvr } = arrangeDeferralDelegate();
+    test("pauses event footage at debug in the controller's words while the controller is out of reach, through " + lever, async () => {
 
-    // Mark the disruption as one we induced before arming, so the deferral edge reads the rebooting phase.
-    nvr.phase = "rebooting";
+      const { delegate, logEntries, nvr } = arrangeDeferralDelegate();
+
+      nvr.client.connection[lever] = true;
+
+      delegate.updateRecordingActive(true);
+      await settle();
+
+      assert.equal(logCount(logEntries, "debug", "until the Protect controller is reachable again"), 1, lever + ": the controller's pause logs at debug");
+      assert.equal(logCount(logEntries, "warn", "unavailable until"), 0, lever + ": and nothing of it at warn");
+    });
+  }
+
+  // Paused for the CONNECTION. A controller the plugin can still vouch for whose connection is unhealthy leaves a camera that reads online unreachable, and no
+  // controller line tells that, which is why the camera tells it at WARN in the controller's words and resumes at info. The row moves the connection's health and
+  // leaves the camera's record online, the state production reaches, since there a camera's reachability is its connection's health and its record together.
+  test("pauses event footage at warn in the controller's words while the connection is unhealthy and the controller still stands, and resumes at info", async () => {
+
+    const { delegate, host, logEntries, nvr } = arrangeDeferralDelegate();
+
+    host.isOnline = true;
+    nvr.client.connection.isHealthy = false;
 
     delegate.updateRecordingActive(true);
     await settle();
 
-    assert.equal(logCount(logEntries, "debug", "deferred until the camera is online"), 1, "an expected deferral logs at debug");
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 0, "an expected deferral does not log at warn");
+    assert.equal(logCount(logEntries, "warn", "until the Protect controller is reachable again"), 1, "the unhealthy connection's pause logs at warn");
+
+    nvr.client.connection.isHealthy = true;
+    setCameraOnline(host, true);
+
+    await delegate.configureTimeshifting();
+    await settle();
+
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 1, "and its resume at info");
   });
 
-  // Deferred while EXPECTED, through the settling-tail half - the reclassification this classification exists for. The controller has already finished rebooting and
-  // returned to running, so the phase alone reads organic, yet the plugin observed that reboot moments ago and every camera blips as it re-establishes. The disruption
-  // belongs to the reboot rather than to this camera, so the deferral is expected and drops to DEBUG.
-  test("quiets the deferred-offline notice to debug inside the settling tail of an observed reboot", async () => {
+  // A camera offline inside a reboot's settling tail is the reboot's to explain, though its controller is reachable: the controller expects the disruption, which
+  // quiets the camera's pause to DEBUG in the camera's words, and its resume with it.
+  test("pauses and resumes event footage at debug for a camera offline inside an observed reboot's settling tail", async () => {
 
-    const { delegate, logEntries, nvr } = arrangeDeferralDelegate();
+    const { delegate, host, logEntries, nvr } = arrangeDeferralDelegate();
 
-    // The phase is the default "running", so only the freshly-observed reboot can classify this disruption as expected.
     nvr.lastRebootObservedAt = nvr.platform.clock.now();
 
     delegate.updateRecordingActive(true);
     await settle();
 
-    assert.equal(logCount(logEntries, "debug", "deferred until the camera is online"), 1, "a deferral inside the reboot's settling tail logs at debug");
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 0, "a deferral inside the reboot's settling tail does not log at warn");
+    assert.equal(logCount(logEntries, "debug", "unavailable until the camera is back online"), 1, "the camera's pause logs at debug inside the tail");
+    assert.equal(logCount(logEntries, "warn", "unavailable until"), 0, "and nothing of it at warn");
+
+    setCameraOnline(host, true);
+
+    await delegate.configureTimeshifting();
+    await settle();
+
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 1, "its resume logs at debug with it");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 0, "and not at info");
   });
 
-  // The settling tail's far edge. The same running-phase deferral, but the observed reboot is older than the window, so the tail does not explain this camera and the
-  // deferral is organic at WARN. Paired with the arm above, this holds the tail to a window rather than a permanent quieting of everything that follows a reboot.
-  test("logs the deferred-offline notice at warn once an observed reboot's settling tail has elapsed", async () => {
+  // The settling tail's far edge. The same camera offline, but the observed reboot is older than the window, which leaves the tail explaining nothing about this camera
+  // and its pause at WARN. Paired with the row above, this holds the tail to a window rather than a permanent quieting of everything that follows a reboot.
+  test("pauses event footage at warn once an observed reboot's settling tail has elapsed", async () => {
 
     const { delegate, logEntries, nvr } = arrangeDeferralDelegate();
 
-    // A reboot observed longer ago than the window puts this deferral comfortably outside the tail.
+    // A reboot observed longer ago than the window puts this pause comfortably outside the tail.
     nvr.lastRebootObservedAt = nvr.platform.clock.now() - PROTECT_NVR_REBOOT_RECENCY_MS - 5000;
 
     delegate.updateRecordingActive(true);
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 1, "a deferral past the reboot's settling tail logs at warn");
-    assert.equal(logCount(logEntries, "debug", "deferred until the camera is online"), 0, "a deferral past the reboot's settling tail does not log at debug");
+    assert.equal(logCount(logEntries, "warn", "unavailable until the camera is back online"), 1, "a pause past the reboot's settling tail logs at warn");
+    assert.equal(logCount(logEntries, "debug", "unavailable until the camera is back online"), 0, "and not at debug");
   });
 
-  // Resolution while ORGANIC. A recording deferred at the running phase, then the camera returns and the timeshift actually starts: the successful-start path announces
-  // the resumption at WARN (matching the deferral's organic origin). The start genuinely succeeds because the segment-yielding double resolves whenEstablished true.
-  // Both-level assertion: warn === 1, debug === 0.
-  test("announces the resumption at warn when an organic deferral re-establishes", async () => {
+  // A pause the controller's absence opened, whose camera reads offline once the controller is back, is the camera's from that note on: its pause is told at WARN
+  // then, and its resume at info once the camera returns.
+  test("a controller's pause whose camera is still offline when the controller returns is told as the camera's at warn, and resumes at info", async () => {
+
+    const { delegate, host, logEntries, nvr, supervisor } = arrangeDeferralDelegate();
+
+    nvr.client.connection.isLost = true;
+
+    delegate.updateRecordingActive(true);
+    await settle();
+
+    assert.equal(logCount(logEntries, "warn", "unavailable until"), 0, "nothing reaches warn while the controller is out of reach");
+
+    nvr.client.connection.isLost = false;
+    supervisor.noteConnectionChanged();
+    supervisor.noteConnectionChanged();
+
+    assert.equal(logCount(logEntries, "warn", "unavailable until the camera is back online"), 1, "the camera's pause is told once the controller is back");
+
+    setCameraOnline(host, true);
+
+    await delegate.configureTimeshifting();
+    await settle();
+
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 1, "and its resume at info");
+  });
+
+  // The same pause becoming the camera's inside a reboot's settling tail: the controller came back from a reboot it was seen to take, and expects every camera to blip
+  // as it re-establishes, which latches the camera's pause quiet at the note, told at DEBUG with its resume.
+  test("a controller's pause that becomes the camera's inside an observed reboot's settling tail is told at debug, and resumes at debug", async () => {
+
+    const { delegate, host, logEntries, nvr, supervisor } = arrangeDeferralDelegate();
+
+    nvr.client.connection.isLost = true;
+
+    delegate.updateRecordingActive(true);
+    await settle();
+
+    nvr.lastRebootObservedAt = nvr.platform.clock.now();
+    nvr.client.connection.isLost = false;
+    supervisor.noteConnectionChanged();
+
+    assert.equal(logCount(logEntries, "debug", "unavailable until the camera is back online"), 1, "the camera's pause is told at debug inside the tail");
+    assert.equal(logCount(logEntries, "warn", "unavailable until"), 0, "and nothing of it at warn");
+
+    setCameraOnline(host, true);
+
+    await delegate.configureTimeshifting();
+    await settle();
+
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 1, "its resume logs at debug with it");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 0, "and not at info");
+  });
+
+  // A supervisor that has shut down tells nothing at a connection note, though it still holds the controller's pause it opened: a supervisor past its shutdown does
+  // not speak for its camera's footage.
+  test("a shut-down supervisor tells no pause at a connection note", async () => {
+
+    const { delegate, logEntries, nvr, supervisor } = arrangeDeferralDelegate();
+
+    nvr.client.connection.isLost = true;
+
+    delegate.updateRecordingActive(true);
+    await settle();
+
+    supervisor.shutdown();
+    nvr.client.connection.isLost = false;
+    supervisor.noteConnectionChanged();
+
+    assert.equal(logCount(logEntries, "warn", "unavailable until") + logCount(logEntries, "debug", "unavailable until the camera"), 0, "the note tells nothing");
+  });
+
+  // Resolution for the CAMERA. A camera's pause, then the camera returns and the timeshift actually starts: the successful-start path announces the resume at INFO,
+  // since it is good news. The start genuinely succeeds because the segment-yielding double resolves whenEstablished true. Both-level assertion: info === 1,
+  // debug === 0.
+  test("announces the resume at info when a camera's pause re-establishes", async () => {
 
     const { delegate, host, logEntries } = arrangeDeferralDelegate();
 
@@ -203,45 +318,44 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
     delegate.updateRecordingActive(true);
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 1, "the organic deferral was logged");
+    assert.equal(logCount(logEntries, "warn", "unavailable until the camera is back online"), 1, "the camera's pause was logged");
 
-    // The camera returns; the reconcile now reaches the successful-start path and announces the resumption.
-    host.isReachable = true;
+    // The camera returns; the reconcile now reaches the successful-start path and announces the resume.
+    setCameraOnline(host, true);
 
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 1, "an organic resumption announces at warn");
-    assert.equal(logCount(logEntries, "debug", "has started now that the camera is online"), 0, "an organic resumption does not announce at debug");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 1, "a camera's resume announces at info");
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 0, "a camera's resume does not announce at debug");
   });
 
-  // Resolution while EXPECTED - the latch-not-phase proof. A recording deferred while the controller was rebooting (captured origin: expected), then the camera returns
-  // AFTER the controller is back, so the phase is "running" again at the resolution reconcile. The resumption must announce at DEBUG, driven by the captured
-  // origin the episode captured, NOT by a fresh classification read - a current read at this point would find a running controller with no reboot observed and wrongly
-  // announce at warn, failing this test. This is the decisive case capturing the origin at the open edge exists for.
-  test("announces the resumption at debug from the captured expected origin even though the phase is running at resolution", async () => {
+  // Resolution for the CONTROLLER - the latch-not-read proof. A recording deferred while the controller was out of reach (captured cause: controller), then the camera
+  // returns AFTER the controller is back, so the controller reads reachable again at the resolution reconcile. The resume must announce at DEBUG, driven by the cause
+  // the episode captured, NOT by a fresh read - a current read at this point would find a reachable controller and announce at info, failing this test. This is the
+  // decisive case capturing the cause at the open edge exists for.
+  test("announces the resume at debug from the captured controller cause even though the controller is reachable at resolution", async () => {
 
     const { delegate, host, logEntries, nvr } = arrangeDeferralDelegate();
 
-    // Open the deferral while the controller is rebooting: the origin is captured as expected.
-    nvr.phase = "rebooting";
+    // Open the deferral while the controller is rebooting: the cause is captured as the controller's.
+    nvr.client.connection.isRebooting = true;
 
     delegate.updateRecordingActive(true);
     await settle();
 
-    assert.equal(logCount(logEntries, "debug", "deferred until the camera is online"), 1, "the expected deferral was logged at debug");
+    assert.equal(logCount(logEntries, "debug", "until the Protect controller is reachable again"), 1, "the controller's pause was logged at debug");
 
-    // The controller has finished rebooting (phase back to running) and the camera is online again. A fresh classification read here would call the recovery organic;
-    // the captured latch must keep it expected.
-    nvr.phase = "running";
-    host.isReachable = true;
+    // The controller has finished rebooting and the camera is online again. A fresh read here would call the resume the camera's; the captured cause must keep it the
+    // controller's.
+    nvr.client.connection.isRebooting = false;
+    setCameraOnline(host, true);
 
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "debug", "has started now that the camera is online"), 1, "the expected resumption announces at debug from the captured origin");
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 0,
-      "the expected resumption does not announce at warn (a fresh classification read would)");
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 1, "the controller's resume announces at debug from the captured cause");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 0, "the controller's resume does not announce at info (a fresh read would)");
   });
 
   // No resolution when recording cannot actually run. A recording is deferred offline, then the camera becomes reachable BUT the timeshift start fails (the livestream
@@ -256,18 +370,18 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
     delegate.updateRecordingActive(true);
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 1, "the deferral was logged");
+    assert.equal(logCount(logEntries, "warn", "unavailable until the camera is back online"), 1, "the deferral was logged");
 
     // The camera becomes reachable, but starve the buffer so the start fails (whenEstablished resolves false on the segment-less double) - the reconcile takes the
     // start-failure early return and never reaches the successful-start path.
-    host.isReachable = true;
+    setCameraOnline(host, true);
     host.livestreamMediaSegments = 0;
 
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 0, "no resumption is announced at warn when the start fails");
-    assert.equal(logCount(logEntries, "debug", "has started now that the camera is online"), 0, "no resumption is announced at debug when the start fails");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 0, "no resumption is announced at info when the start fails");
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 0, "no resumption is announced at debug when the start fails");
   });
 
   // The deferred-offline resumption must survive a FAILED first post-online start and still fire on the pass that actually re-establishes. A recording is deferred
@@ -282,16 +396,16 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
     delegate.updateRecordingActive(true);
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 1, "the deferral was logged");
+    assert.equal(logCount(logEntries, "warn", "unavailable until the camera is back online"), 1, "the deferral was logged");
 
     // The camera becomes reachable, but starve the buffer so the first start fails (whenEstablished resolves false on the segment-less double).
-    host.isReachable = true;
+    setCameraOnline(host, true);
     host.livestreamMediaSegments = 0;
 
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 0, "no resumption is announced while the first start fails");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 0, "no resumption is announced while the first start fails");
 
     // The buffer re-fills and the second start succeeds. The resumption fires on THIS real restart, even though the edge-detect input was cleared by the failing pass.
     host.livestreamMediaSegments = Math.ceil(PROTECT_TIMESHIFT_BUFFER_MAXDURATION / PROTECT_SEGMENT_RESOLUTION) + 10;
@@ -299,89 +413,89 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 1, "the resumption fires on the real restart after the earlier failure");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 1, "the resumption fires on the real restart after the earlier failure");
   });
 
-  // Classification stability across a CONTINUOUS offline. The origin is captured once, at the open edge, and a phase change while the camera stays offline never
-  // re-opens the episode: no second deferral line, and - the arm that actually tells the two apart - the eventual resolution still announces at the ORIGINAL level. A
-  // mid-episode reclassification would leave the episode reading expected and quietly move the resolution to debug, even if it never logged a line of its own.
-  test("a phase change during a continuous offline neither re-logs the deferral nor moves the resolution's level", async () => {
+  // Cause stability across a CONTINUOUS offline. The cause is captured once, at the open edge, and a controller loss while the camera stays offline never re-opens
+  // the episode: no second pause line, and - the arm that actually tells the two apart - the eventual resume still announces at the ORIGINAL cause's level. A
+  // mid-episode reclassification would leave the episode reading the controller's and quietly move the resume to debug, even if it never logged a line of its own.
+  test("a controller loss during a continuous offline neither re-logs the pause nor moves the resume's level", async () => {
 
     const { delegate, host, logEntries, nvr } = arrangeDeferralDelegate();
 
-    // Open the episode organically: offline at the running phase.
+    // Open the episode for the camera: offline while its controller is reachable.
     delegate.updateRecordingActive(true);
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 1, "the organic deferral opened at warn");
+    assert.equal(logCount(logEntries, "warn", "unavailable until the camera is back online"), 1, "the camera's pause opened at warn");
 
-    // The controller starts an induced reboot while the camera is STILL offline. The camera never came back, so no open edge fires and the episode keeps its origin.
-    nvr.phase = "rebooting";
+    // The controller is lost while the camera is STILL offline. The camera never came back, so no open edge fires and the episode keeps its cause.
+    nvr.client.connection.isLost = true;
 
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 1, "the continuous offline did not re-log the deferral at warn");
-    assert.equal(logCount(logEntries, "debug", "deferred until the camera is online"), 0, "the continuous offline did not re-log the deferral at debug");
+    assert.equal(logCount(logEntries, "warn", "unavailable until"), 1, "the continuous offline did not re-log the pause at warn");
+    assert.equal(logCount(logEntries, "debug", "unavailable until"), 0, "the continuous offline did not re-log the pause at debug");
 
-    // The controller finishes rebooting and the camera returns, so the buffer starts and the resolution narrates against the origin captured at the open edge.
-    nvr.phase = "running";
-    host.isReachable = true;
+    // The controller returns and the camera with it, so the buffer starts and the resume narrates against the cause captured at the open edge.
+    nvr.client.connection.isLost = false;
+    setCameraOnline(host, true);
 
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 1, "the resolution kept the origin the episode opened with");
-    assert.equal(logCount(logEntries, "debug", "has started now that the camera is online"), 0, "no mid-episode reclassification moved the resolution to debug");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 1, "the resume kept the cause the episode opened with");
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 0, "no mid-episode reclassification moved the resume to debug");
   });
 
-  // A flicker RE-OPENS the episode, and the last classification wins. The camera comes back but the start fails, clearing the edge-detect input without resolving
-  // anything; the camera then drops again under an induced reboot, so the open edge fires afresh, logs a second deferral line at the new level, and overwrites the
-  // captured origin. The resolution that finally lands narrates at that last-captured level, exactly once - and a further kick after it narrates nothing at all.
-  test("a flicker re-opens the deferral at the new classification and resolves once at the last captured origin", async () => {
+  // A flicker RE-OPENS the episode, and the last cause wins. The camera comes back but the start fails, clearing the edge-detect input without resolving anything; the
+  // camera then drops again with its controller lost, so the open edge fires afresh, logs a second pause line for the new cause, and overwrites the captured cause.
+  // The resume that finally lands narrates at that last-captured cause's level, exactly once - and a further kick after it narrates nothing at all.
+  test("a flicker re-opens the pause for the new cause and resumes once at the last captured cause", async () => {
 
     const { delegate, host, logEntries, nvr } = arrangeDeferralDelegate();
 
-    // Open the episode organically: offline at the running phase.
+    // Open the episode for the camera: offline while its controller is reachable.
     delegate.updateRecordingActive(true);
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 1, "the organic deferral opened at warn");
+    assert.equal(logCount(logEntries, "warn", "unavailable until the camera is back online"), 1, "the camera's pause opened at warn");
 
     // The camera returns, but a starved buffer fails the start: nothing resolves, and the edge-detect input clears.
-    host.isReachable = true;
+    setCameraOnline(host, true);
     host.livestreamMediaSegments = 0;
 
     await delegate.configureTimeshifting();
     await settle();
 
-    // The camera drops again, this time under a reboot we induced. The open edge fires afresh and reclassifies the episode.
-    host.isReachable = false;
-    nvr.phase = "rebooting";
+    // The camera drops again, this time with its controller lost. The open edge fires afresh and captures the controller's cause.
+    setCameraOnline(host, false);
+    nvr.client.connection.isLost = true;
 
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "debug", "deferred until the camera is online"), 1, "the re-open logged its own deferral line at the new level");
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 1, "the re-open did not repeat the original level's line");
+    assert.equal(logCount(logEntries, "debug", "until the Protect controller is reachable again"), 1, "the re-open logged its own pause line for the new cause");
+    assert.equal(logCount(logEntries, "warn", "unavailable until"), 1, "the re-open did not repeat the original cause's line");
 
-    // The reboot completes and the camera returns to a fillable buffer, so the start succeeds and the resolution narrates.
-    nvr.phase = "running";
-    host.isReachable = true;
+    // The controller returns and the camera with it, to a fillable buffer, so the start succeeds and the resume narrates.
+    nvr.client.connection.isLost = false;
+    setCameraOnline(host, true);
     host.livestreamMediaSegments = Math.ceil(PROTECT_TIMESHIFT_BUFFER_MAXDURATION / PROTECT_SEGMENT_RESOLUTION) + 10;
 
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "debug", "has started now that the camera is online"), 1, "the resolution narrated once at the last captured origin");
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 0, "the overwritten origin did not also narrate");
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 1, "the resume narrated once at the last captured cause");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 0, "the overwritten cause did not also narrate");
 
     // A further kick against the running buffer must narrate nothing: the resolution closed the episode.
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "debug", "has started now that the camera is online"), 1, "a kick after the resolution did not narrate a second time at debug");
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 0, "a kick after the resolution did not narrate at warn either");
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 1, "a kick after the resolution did not narrate a second time at debug");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 0, "a kick after the resolution did not narrate at info either");
   });
 
   // The re-log is per RE-OPEN, not per level change: a flicker whose classification is unchanged still logs a second deferral line, because the open edge is what
@@ -394,33 +508,33 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
     delegate.updateRecordingActive(true);
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 1, "the organic deferral opened at warn");
+    assert.equal(logCount(logEntries, "warn", "unavailable until the camera is back online"), 1, "the organic deferral opened at warn");
 
     // The camera returns, but a starved buffer fails the start: nothing resolves, and the edge-detect input clears.
-    host.isReachable = true;
+    setCameraOnline(host, true);
     host.livestreamMediaSegments = 0;
 
     await delegate.configureTimeshifting();
     await settle();
 
     // The camera drops again with the phase unchanged, so the re-open classifies identically to the first.
-    host.isReachable = false;
+    setCameraOnline(host, false);
 
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 2, "the re-open logged a second deferral line at the same level");
-    assert.equal(logCount(logEntries, "debug", "deferred until the camera is online"), 0, "the unchanged classification never dropped a line to debug");
+    assert.equal(logCount(logEntries, "warn", "unavailable until the camera is back online"), 2, "the re-open logged a second deferral line at the same level");
+    assert.equal(logCount(logEntries, "debug", "unavailable until the camera is back online"), 0, "the unchanged classification never dropped a line to debug");
 
     // The camera returns to a fillable buffer, so the start succeeds and the single resolution narrates.
-    host.isReachable = true;
+    setCameraOnline(host, true);
     host.livestreamMediaSegments = Math.ceil(PROTECT_TIMESHIFT_BUFFER_MAXDURATION / PROTECT_SEGMENT_RESOLUTION) + 10;
 
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 1, "the two deferral lines resolved with a single resumption");
-    assert.equal(logCount(logEntries, "debug", "has started now that the camera is online"), 0, "the resumption did not also narrate at debug");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 1, "the two deferral lines resolved with a single resumption");
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 0, "the resumption did not also narrate at debug");
   });
 
   // Negative control for the demand-disable reset, asserted on the FIELD. A recording is deferred offline (a resolution becomes owed), then disabled. The disable edge
@@ -434,7 +548,7 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
 
     host.stream = new TestStreamingDelegate();
     host.selectSubstrateChannel = (): ChannelProfile => makeChannelProfile(host);
-    host.isReachable = false;
+    setCameraOnline(host, false);
 
     const supervisor = new InspectableSupervisor(host);
 
@@ -446,7 +560,7 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
 
     // The divergence moment, and what makes the reads above and below genuinely distinguishing: the camera comes back but the starved buffer fails the start, so the
     // edge-detect input clears while the episode still owes its resolution. A projection reading the edge input instead of the episode answers false right here.
-    host.isReachable = true;
+    setCameraOnline(host, true);
     host.livestreamMediaSegments = 0;
 
     await supervisor.reconcile();
@@ -456,7 +570,7 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
 
     // Restore the offline state the disable is asserted against. This flip deliberately drives no reconcile: the disable below writes the demand before its own pass
     // runs, so no pass ever observes an offline camera with recording still enabled, and no second deferral line can fire from it.
-    host.isReachable = false;
+    setCameraOnline(host, false);
 
     // Disable recording during the deferral. The disable edge must clear the pending-resolution field so the disabled episode owes nothing.
     await supervisor.setRecordingDemand({ config: makeRecordingConfig(), isRecording: false });
@@ -478,7 +592,7 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
 
     host.stream = new TestStreamingDelegate();
     host.selectSubstrateChannel = (): ChannelProfile => makeChannelProfile(host);
-    host.isReachable = false;
+    setCameraOnline(host, false);
 
     const supervisor = new InspectableSupervisor(host);
 
@@ -493,7 +607,7 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
     const double = makeControllableLivestreamDouble({ deferEstablishment: true });
 
     host.livestreamSubscriptions.push(double);
-    host.isReachable = true;
+    setCameraOnline(host, true);
 
     const suspendedPass = supervisor.reconcile();
 
@@ -515,9 +629,9 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
     await settle();
 
     assert.equal(supervisor.pendingResolution, false, "the episode stayed closed once the suspended pass resumed");
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 0, "the retired episode narrated no resolution at warn");
-    assert.equal(logCount(logEntries, "debug", "has started now that the camera is online"), 0, "the retired episode narrated no resolution at debug");
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 0, "the declined start acknowledged no recording configuration");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 0, "the retired episode narrated no resolution at info");
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 0, "the retired episode narrated no resolution at debug");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 0, "the declined start acknowledged no recording configuration");
   });
 
   // A reconcile asked after shutdown runs no pass, and the order of the arrangement is what makes that observable. The supervisor is shut down first, and only then
@@ -538,7 +652,7 @@ describe("timeshift supervisor deferred-offline and resolution logging", () => {
     supervisor.shutdown();
 
     // The camera goes offline after the shutdown, so a pass run for the push below would open the deferral episode.
-    host.isReachable = false;
+    setCameraOnline(host, false);
 
     const logCountBeforePush = logEntries.length;
 
@@ -570,7 +684,7 @@ describe("timeshift supervisor never-rejecting reconcile", () => {
     const { host, logEntries, supervisor } = await arrangeEnabledDelegate();
 
     // Take the camera offline and make the buffer's stop throw. The offline pass opens the deferral (its warn and field update run first), then throws at buffer.stop.
-    host.isReachable = false;
+    setCameraOnline(host, false);
     supervisor.buffer.stop = (): boolean => { throw new Error("stop boom"); };
 
     // Capture any unhandled rejection the throwing pass might float through the reconcile chokepoint.
@@ -589,17 +703,18 @@ describe("timeshift supervisor never-rejecting reconcile", () => {
     }
 
     assert.equal(floats.length, 0, "the throwing pass did not float an unhandled rejection through the reconcile chokepoint");
-    assert.ok(logCount(logEntries, "warn", "deferred until the camera is online") >= 1, "the deferral bookkeeping ran before the throw - the deferral warn fired");
+    assert.ok(logCount(logEntries, "warn", "unavailable until the camera is back online") >= 1,
+      "the deferral bookkeeping ran before the throw - the deferral warn fired");
     assert.equal(logCount(logEntries, "error", "could not be updated and will be retried"), 1, "the caught failure logged exactly one retry line");
 
     // The next request still runs a pass and the deferral field the throwing pass set is intact: bring the camera back online and a fresh reconcile recovers, firing
     // the resumption that consults that very field.
-    host.isReachable = true;
+    setCameraOnline(host, true);
 
     await supervisor.reconcile();
     await settle();
 
-    assert.ok(logCount(logEntries, "warn", "has started now that the camera is online") >= 1,
+    assert.ok(logCount(logEntries, "info", "event footage is available again") >= 1,
       "the resumption fires on recovery, proving the throwing pass had already updated the deferral bookkeeping before it threw");
   });
 });
@@ -641,7 +756,7 @@ describe("timeshift supervisor narration liveness guard", () => {
     host.selectSubstrateChannel = (): ChannelProfile => makeChannelProfile(host);
 
     // Begin offline so the recording demand opens a deferral episode - the resolution a phantom narration would wrongly close.
-    host.isReachable = false;
+    setCameraOnline(host, false);
 
     const supervisor = new DeathAtSettleSupervisor(host);
 
@@ -649,20 +764,20 @@ describe("timeshift supervisor narration liveness guard", () => {
     await supervisor.setRecordingDemand({ config: makeRecordingConfig(), isRecording: true });
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 1, "the deferral episode opened while offline");
+    assert.equal(logCount(logEntries, "warn", "unavailable until the camera is back online"), 1, "the deferral episode opened while offline");
 
     // Phase 1: the camera returns. The first start succeeds on the one queued double, but the death lands inside the settle window before the pass narrates. The death
     // re-arms a follow-up pass, which falls back to the starved parking double and fails to re-establish, so nothing narrates at all.
-    host.isReachable = true;
+    setCameraOnline(host, true);
     host.livestreamMediaSegments = 0;
     host.livestreamSubscriptions.push(makeControllableLivestreamDouble());
 
     await supervisor.reconcile();
     await settle();
 
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 0, "the phantom acknowledgment was suppressed for the buffer that died in the window");
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 0, "the phantom deferral resolution was suppressed at warn");
-    assert.equal(logCount(logEntries, "debug", "has started now that the camera is online"), 0, "the phantom deferral resolution was suppressed at debug");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 0, "the phantom acknowledgment was suppressed for the buffer that died in the window");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 0, "the phantom deferral resolution was suppressed at info");
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 0, "the phantom deferral resolution was suppressed at debug");
     assert.equal(supervisor.buffer.isStarted, false, "the starved follow-up pass could not re-establish, so the buffer is stopped");
     assert.equal(host.livestreamCalls.length, 2, "the death bought exactly one further pass, which made the second livestream call");
 
@@ -673,8 +788,8 @@ describe("timeshift supervisor narration liveness guard", () => {
     await supervisor.reconcile();
     await settle();
 
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 1, "the acknowledgment latch survived the phantom and fires once on the honest retry");
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 1, "the deferral resolution survived and fires once on the honest retry");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 1, "the acknowledgment latch survived the phantom and fires once on the honest retry");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 1, "the deferral resolution survived and fires once on the honest retry");
     assert.equal(supervisor.buffer.isStarted, true, "the honest retry re-established the buffer");
   });
 });
@@ -692,19 +807,19 @@ describe("timeshift supervisor enable-acknowledgment lifecycle", () => {
 
     // The arrange already armed recording once (updateRecordingActive(true) reached the reconcile's successful-start path), so the first enable acknowledged exactly
     // once - the relocation is behavior-preserving for the first enable.
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 1, "the first enable acknowledged the configuration exactly once");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 1, "the first enable acknowledged the configuration exactly once");
 
     // A redundant reconcile WHILE STILL ENABLED (no disable) must NOT re-acknowledge: the timeshift is already running on the desired channel, so the reconcile reaches
     // the shared acknowledgment gate with the flag already set and does not re-acknowledge. This is what proves "once per episode" rather than "once per reconcile".
     await delegate.configureTimeshifting();
     await settle();
 
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 1, "a redundant reconcile within the same enable episode did not re-acknowledge");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 1, "a redundant reconcile within the same enable episode did not re-acknowledge");
 
     // Disable ends the episode: the "Disabling..." transition log fires and the acknowledgment flag is reset.
     delegate.updateRecordingActive(false);
 
-    assert.ok(logCount(logEntries, "info", "Disabling HomeKit Secure Video event recording.") >= 1, "the disable logged its transition");
+    assert.ok(logCount(logEntries, "info", "HKSV: HomeKit turned off event recording for this camera.") >= 1, "the disable logged its transition");
 
     // Re-enable starts a fresh episode: the reconcile re-establishes the buffer (the segment-yielding double re-yields on the second start) and reaches the
     // successful-start path again, so the acknowledgment fires a SECOND time. logCount === 2 is false against the un-reset flag (which would log only the first enable,
@@ -712,7 +827,7 @@ describe("timeshift supervisor enable-acknowledgment lifecycle", () => {
     delegate.updateRecordingActive(true);
     await settle();
 
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 2, "the re-enable re-acknowledged the configuration, so the ack fired on each enable");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 2, "the re-enable re-acknowledged the configuration, so the ack fired on each enable");
   });
 
   /* The disable race. A start can be suspended across its await while HomeKit turns recording off underneath it, and the pass that resumes still holds the demand it
@@ -746,7 +861,7 @@ describe("timeshift supervisor enable-acknowledgment lifecycle", () => {
     await settle();
 
     assert.equal(supervisor.buffer.isStarted, false, "the start is held in flight, so the pass is suspended before its narration");
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 0, "nothing has been acknowledged yet - the buffer is not up");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 0, "nothing has been acknowledged yet - the buffer is not up");
 
     // HomeKit disables recording while that pass is held. The demand write is synchronous, so it lands before the pass can resume.
     void supervisor.setRecordingDemand({ config: makeRecordingConfig(), isRecording: false });
@@ -768,13 +883,13 @@ describe("timeshift supervisor enable-acknowledgment lifecycle", () => {
 
     const { logEntries, supervisor } = await arrangeDisableRace();
 
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 0, "the pass acknowledged nothing for a recording that had already been disabled");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 0, "the pass acknowledged nothing for a recording that had already been disabled");
 
     // A genuine enable afterwards. It re-establishes through the segment-yielding double and reaches the same commit point, this time with a live demand.
     await supervisor.setRecordingDemand({ config: makeRecordingConfig(), isRecording: true });
     await settle();
 
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 1, "the next genuine enable acknowledged exactly once, so the raced pass had left nothing latched");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 1, "the next genuine enable acknowledged exactly once, so the raced pass had left nothing latched");
   });
 
   // The same window, read through the buffer's state once the passes the disable joined have settled. The raced start committed a running buffer, and only the
@@ -796,7 +911,7 @@ describe("timeshift supervisor demand-edge episode resets", () => {
 
     const { logEntries, supervisor } = await arrangeEnabledDelegate();
 
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 1, "the initial enable acknowledged once");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 1, "the initial enable acknowledged once");
 
     const config = makeRecordingConfig();
 
@@ -807,7 +922,7 @@ describe("timeshift supervisor demand-edge episode resets", () => {
     await settle();
 
     // Exactly one more acknowledgment: the flap closed the old episode on the disable edge and re-acknowledged once on the enable's successful restart.
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 2, "the flap re-acknowledged exactly once");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 2, "the flap re-acknowledged exactly once");
     assert.equal(supervisor.buffer.isStarted, true, "the flap settled with the buffer running");
   });
 });
@@ -947,9 +1062,9 @@ describe("timeshift supervisor shutdown", () => {
     assert.equal(double.disposed, true, "the declined start disposed the subscription it opened");
     assert.equal(supervisor.buffer.isStarted, false, "the buffer never started");
     assert.equal(supervisor.buffer.channelProfile, null, "no channel profile committed");
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 0, "the shutdown-raced start emitted no acknowledgment");
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 0, "no deferral resolution narrated at warn");
-    assert.equal(logCount(logEntries, "debug", "has started now that the camera is online"), 0, "no deferral resolution narrated at debug");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 0, "the shutdown-raced start emitted no acknowledgment");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 0, "no deferral resolution narrated at info");
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 0, "no deferral resolution narrated at debug");
   });
 
   // A follow-up queued before a shutdown does not run after it. The in-flight race's arrangement holds a start on a deferred establishment, and a reconcile asked
@@ -1027,9 +1142,9 @@ describe("timeshift supervisor shutdown", () => {
     await supervisor.setRecordingDemand({ config: makeRecordingConfig(), isRecording: true });
     await settle();
 
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 0, "the settle-window shutdown emitted no acknowledgment");
-    assert.equal(logCount(logEntries, "warn", "has started now that the camera is online"), 0, "no deferral resolution narrated at warn");
-    assert.equal(logCount(logEntries, "debug", "has started now that the camera is online"), 0, "no deferral resolution narrated at debug");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 0, "the settle-window shutdown emitted no acknowledgment");
+    assert.equal(logCount(logEntries, "info", "event footage is available again"), 0, "no deferral resolution narrated at info");
+    assert.equal(logCount(logEntries, "debug", "event footage is available again"), 0, "no deferral resolution narrated at debug");
     assert.equal(supervisor.buffer.isStarted, false, "the shutdown stopped the committed buffer before the guard read it");
     assert.equal(double.disposed, true, "the shutdown's stop disposed the committed subscription");
     assert.equal(stoppedEmits, 1, "the committed subscription was released exactly once");
@@ -1167,7 +1282,7 @@ describe("timeshift supervisor streaming arm", () => {
 
     assert.equal(supervisor.buffer.isStarted, true, "the streaming arm started the standing buffer");
     assert.equal(logCount(logEntries, "debug", "Timeshift buffer started for livestreaming."), 1, "a streaming-only start narrates at debug");
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 0, "a streaming-only start emits no HKSV acknowledgment");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 0, "a streaming-only start emits no HKSV acknowledgment");
   });
 
   // A streaming-only camera going offline is already covered by the controller/camera narration, so its deferral is silent: the deferral block stays gated on the
@@ -1176,14 +1291,14 @@ describe("timeshift supervisor streaming arm", () => {
 
     const { host, logEntries, supervisor } = arrangeStreamingHost();
 
-    host.isReachable = false;
+    setCameraOnline(host, false);
 
     await supervisor.reconcile();
     await settle();
 
     assert.equal(supervisor.buffer.isStarted, false, "the offline camera did not start the buffer");
-    assert.equal(logCount(logEntries, "warn", "deferred until the camera is online"), 0, "a streaming-only offline does not defer at warn");
-    assert.equal(logCount(logEntries, "debug", "deferred until the camera is online"), 0, "a streaming-only offline does not defer at debug");
+    assert.equal(logCount(logEntries, "warn", "unavailable until the camera is back online"), 0, "a streaming-only offline does not defer at warn");
+    assert.equal(logCount(logEntries, "debug", "unavailable until the camera is back online"), 0, "a streaming-only offline does not defer at debug");
   });
 
   // The standing-buffer common case: the streaming arm has the buffer already running when the recording arm enables. The acknowledgment must still fire exactly once,
@@ -1196,14 +1311,14 @@ describe("timeshift supervisor streaming arm", () => {
     await settle();
 
     assert.equal(supervisor.buffer.isStarted, true, "the streaming arm left the buffer running");
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 0, "no acknowledgment before recording enables");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 0, "no acknowledgment before recording enables");
 
     // Enable recording against the already-running buffer: the reconcile finds it already on the desired channel and acknowledges on the shared path.
     await supervisor.setRecordingDemand({ config: makeRecordingConfig(), isRecording: true });
     await settle();
 
     assert.equal(supervisor.buffer.isStarted, true, "the buffer is running after the recording arm enabled");
-    assert.equal(logCount(logEntries, "info", "HKSV:"), 1, "the enable acknowledged exactly once on the already-running path");
+    assert.equal(logCount(logEntries, "info", ACKNOWLEDGED), 1, "the enable acknowledged exactly once on the already-running path");
   });
 
   // A running buffer restarted onto a different stream goes through one start. The restart stops the running buffer before it opens the new stream, and the stopped
@@ -1361,8 +1476,8 @@ describe("timeshift supervisor HKSV acknowledgment", () => {
   // HomeKit selected. On the hardware encoder the marker follows the label, a space after it.
   test("names the recording resolution and bitrate HomeKit selected", async () => {
 
-    assert.equal(await acknowledgmentFor(false), "HKSV: High [h264], recording 1920x1080@30fps at 2 Mbps.", "the software acknowledgment names the recording size");
-    assert.equal(await acknowledgmentFor(true), "HKSV: " + HKSV_HARDWARE_MARKER + " High [h264], recording 1920x1080@30fps at 2 Mbps.",
+    assert.equal(await acknowledgmentFor(false), "HKSV: High [h264], event footage at 1920x1080@30fps, 2 Mbps.", "the software acknowledgment names the recording size");
+    assert.equal(await acknowledgmentFor(true), "HKSV: " + HKSV_HARDWARE_MARKER + " High [h264], event footage at 1920x1080@30fps, 2 Mbps.",
       "the hardware acknowledgment carries the marker and a space after its label, and names the recording size");
   });
 });
@@ -1569,7 +1684,7 @@ async function restart(supervisor: ProtectTimeshiftSupervisor): Promise<void> {
 describe("the supervisor's audio-format narration at a buffer start", () => {
 
   const ADVERTISED = { channels: 1, codec: "aac", sampleRate: 16000 } as const;
-  const RESTART_HINT = "restart HBUP to let HomeKit learn the new format";
+  const RESTART_HINT = "Transcoding the audio to match until HBUP restarts.";
 
   // A stream format carrying AAC at the given rate in one channel.
   const mono = (sampleRate: number): LivestreamAudioFormat => ({ channels: 1, codec: "aac", sampleRate });
@@ -1609,7 +1724,7 @@ describe("the supervisor's audio-format narration at a buffer start", () => {
       await supervisor.reconcile();
 
       assert.equal(logCount(logEntries, "info", RESTART_HINT), 1, "the differing format was narrated once at the first start");
-      assert.ok(logEntries.some((entry) => formatLogEntry(entry).includes("now 8 kHz mono, while HomeKit Secure Video records at 16 kHz mono")),
+      assert.ok(logEntries.some((entry) => formatLogEntry(entry).includes("HKSV: this camera's audio is now 8 kHz mono, and HomeKit expects 16 kHz mono.")),
         "the line names the stream's format and the advertised one");
 
       await restart(supervisor);
@@ -1670,7 +1785,7 @@ describe("the supervisor's audio-format narration at a buffer start", () => {
     await restart(supervisor);
 
     assert.equal(logCount(logEntries, "info", RESTART_HINT), 1, "the move to 8 kHz AAC was narrated once");
-    assert.ok(logEntries.some((entry) => formatLogEntry(entry).includes("now 8 kHz mono, while HomeKit Secure Video records at 48 kHz mono.")),
+    assert.ok(logEntries.some((entry) => formatLogEntry(entry).includes("HKSV: this camera's audio is now 8 kHz mono, and HomeKit expects 48 kHz mono.")),
       "the line names the stream's format and the advertisement HomeKit holds");
 
     supervisor.shutdown();

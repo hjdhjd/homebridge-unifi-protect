@@ -25,7 +25,8 @@ import type { API, Logging } from "homebridge";
 import { APIEvent, FeatureOptions, FfmpegCodecs, HAPStatus, Perms, createMqttClient, execProcessFactory, livestreamProcessFactory, parseFfmpegVersionParts,
   recordingProcessFactory, rtpDemuxerFactory, streamingProcessFactory } from "homebridge-plugin-utils";
 import type { CapturingLog, TestHomebridgeApi, TestLogEntry } from "homebridge-plugin-utils/testing";
-import { Characteristic, REAL_TIER_STACK_SKIP, Service, TestStateStore, makeProtectState, makeTestAccessory, makeTestApi, makeTierHost } from "./testing.helpers.ts";
+import { Characteristic, REAL_TIER_STACK_SKIP, Service, TestStateStore, makeProtectState, makeReleasedHost, makeTestAccessory, makeTestApi,
+  makeTierHost } from "./testing.helpers.ts";
 import type { ProtectNvrConfig, ProtectNvrLiveviewConfig } from "unifi-protect";
 import { TestMqttClientFactory, assertNoUnhandledRejections, capturingLog, expectAt, hapStatus, settle, settlePastMqttEnd, settleUntil, triggerGet,
   triggerSet } from "homebridge-plugin-utils/testing";
@@ -63,6 +64,13 @@ function listedAgain(address: string): TestLogEntry {
   return { level: "warn", message: LISTED_AGAIN, params: [address] };
 }
 
+// What a row hands buildPlatform to build the platform over a released host, whose HAP-NodeJS carries no multi-tier camera stack whichever HAP-NodeJS the suites
+// load, which leaves the platform's construction saying nothing of native streaming.
+function onReleasedHost(): { api: TestHomebridgeApi } {
+
+  return { api: makeReleasedHost().api };
+}
+
 /* Build the platform against the smallest doubles its construction reaches.
  *
  * The logger is a callable object because Homebridge's own logger is: the plugin's debug router wraps it, so a plain record would not survive the wrap. The API double
@@ -72,7 +80,7 @@ function listedAgain(address: string): TestLogEntry {
  * @param options              - The configured feature options the platform is constructed with.
  * @param controllers          - The configured controllers value, in whatever shape a hand edit could leave it, or absent for a configuration with none.
  * @param injected             - What a row hands the platform beyond its configuration.
- * @param injected.api         - The API double the platform is constructed over, a stand-in host's for a row that reads the host check, or a fresh one over the
+ * @param injected.api         - The API double the platform is constructed over, a stand-in host's or a released host's for a row that reads one, or a fresh one over the
  *                               HAP-NodeJS every suite loads.
  * @param injected.mqttFactory - The factory the platform's controllers build their MQTT clients through, handed as the fourth argument only when a row names it, so
  *                               the platform is otherwise built with Homebridge's three.
@@ -163,7 +171,7 @@ describe("platform construction and the configured controllers", () => {
   test("entries at one address in its exact, case-varied, space-padded, dotted, and default-port spellings warn once, naming the first entry's address", () => {
 
     const { log } = buildPlatform([], [ { address: "UniFi.local" }, { address: "UNIFI.LOCAL" }, { address: "  unifi.local\t" }, { address: "unifi.local." },
-      { address: "UniFi.local:443" }, { address: "UniFi.local" } ]);
+      { address: "UniFi.local:443" }, { address: "UniFi.local" } ], onReleasedHost());
 
     assert.deepEqual(log.entries, [ NO_CREDENTIALS, listedAgain("UniFi.local") ],
       "the first entry is read, and the first repeat warns once with the address as the first entry stores it while every repeat is skipped");
@@ -172,7 +180,8 @@ describe("platform construction and the configured controllers", () => {
   // An IPv6 literal names one console with or without its brackets, and a port other than the default names another console, so only the bracketed repeat warns.
   test("an IPv6 address repeated in its bracketed spelling warns once, and the same host on another port is read as its own controller", () => {
 
-    const { log } = buildPlatform([], [ { address: "fe80::1" }, { address: "[FE80::1]" }, { address: "unifi.local" }, { address: "unifi.local:8443" } ]);
+    const { log } = buildPlatform([], [ { address: "fe80::1" }, { address: "[FE80::1]" }, { address: "unifi.local" }, { address: "unifi.local:8443" } ],
+      onReleasedHost());
 
     assert.deepEqual(log.entries, [ NO_CREDENTIALS, listedAgain("fe80::1"), NO_CREDENTIALS, NO_CREDENTIALS ],
       "the bracketed repeat is skipped with one warning naming the first entry's address, and the entry on another port is read beside the bare host");
@@ -181,7 +190,7 @@ describe("platform construction and the configured controllers", () => {
   // However many entries repeat an address, the warning is about the address, so it is logged once for it, naming the address as the first entry stores it.
   test("entries at two addresses, one of them repeated twice more, warn once", () => {
 
-    const { log } = buildPlatform([], [ { address: "10.0.0.1" }, { address: "10.0.0.2" }, { address: " 10.0.0.1 " }, { address: "10.0.0.1" } ]);
+    const { log } = buildPlatform([], [ { address: "10.0.0.1" }, { address: "10.0.0.2" }, { address: " 10.0.0.1 " }, { address: "10.0.0.1" } ], onReleasedHost());
 
     assert.deepEqual(log.entries, [ NO_CREDENTIALS, NO_CREDENTIALS, listedAgain("10.0.0.1") ],
       "each address's first entry is read, and the repeated address warns once however many entries repeat it");
@@ -192,7 +201,8 @@ describe("platform construction and the configured controllers", () => {
    */
   test("entries at distinct addresses, and entries with no address, warn nothing", () => {
 
-    const { log } = buildPlatform([], [ { address: "10.0.0.1" }, { address: "10.0.0.2" }, {}, {}, { address: "" }, { address: "" }, { address: 10001 } ]);
+    const { log } = buildPlatform([], [ { address: "10.0.0.1" }, { address: "10.0.0.2" }, {}, {}, { address: "" }, { address: "" }, { address: 10001 } ],
+      onReleasedHost());
 
     assert.deepEqual(log.entries, [ NO_CREDENTIALS, NO_CREDENTIALS, NO_HOST, NO_HOST, NO_HOST, NO_HOST, NO_HOST ],
       "every entry is read and nothing is reported, because no address repeats, and the entry a hand edit left a number is read as one with no address");
@@ -205,7 +215,7 @@ describe("platform construction and the configured controllers", () => {
   test("a padded entry before its clean form is one controller at the trimmed address, warned about once", (t) => {
 
     const { api, log, platform } = buildPlatform([], [ { address: " 10.0.0.1 ", password: "password", username: "padded" },
-      { address: "10.0.0.1", password: "password", username: "clean" } ]);
+      { address: "10.0.0.1", password: "password", username: "clean" } ], onReleasedHost());
 
     t.after(() => void api.emit(APIEvent.SHUTDOWN));
 
@@ -217,7 +227,7 @@ describe("platform construction and the configured controllers", () => {
   test("a padded entry alone reaches its controller trimmed, and the entry Homebridge handed over is left as it stands", (t) => {
 
     const entry = { address: "\tunifi.local  ", password: "password", username: "username" };
-    const { api, log, platform } = buildPlatform([], [entry]);
+    const { api, log, platform } = buildPlatform([], [entry], onReleasedHost());
     const [controller] = configuredControllers(platform);
 
     t.after(() => void api.emit(APIEvent.SHUTDOWN));
@@ -240,14 +250,15 @@ describe("platform construction and the configured controllers", () => {
 
     for(const [ value, label ] of [ [ { address: "10.0.0.1" }, "an object" ], [ "unifi.local", "a non-empty string" ], [ 42, "a number" ] ] as [ unknown, string ][]) {
 
-      assert.deepEqual(buildPlatform([], value).log.entries, [NO_CONTROLLERS], label + " logs the no-controllers line once and nothing about an address or credentials");
+      assert.deepEqual(buildPlatform([], value, onReleasedHost()).log.entries, [NO_CONTROLLERS],
+        label + " logs the no-controllers line once and nothing about an address or credentials");
     }
   });
 
   // A hand edit can leave anything in the list, and an entry that is not an object carries nothing to read, so it is passed over without a line.
   test("a list holding null and a string beside one entry with no credentials constructs and reads the one entry", () => {
 
-    const { log } = buildPlatform([], [ null, "unifi.local", { address: "10.0.0.1" } ]);
+    const { log } = buildPlatform([], [ null, "unifi.local", { address: "10.0.0.1" } ], onReleasedHost());
 
     assert.deepEqual(log.entries, [NO_CREDENTIALS], "construction completes, and only the one entry is read");
   });
@@ -334,7 +345,7 @@ describe("the platform's launch of its controllers", () => {
 
     answerProbe(t);
 
-    const { api, log, platform } = buildPlatform([], [ SECOND, FIRST ]);
+    const { api, log, platform } = buildPlatform([], [ SECOND, FIRST ], onReleasedHost());
     const [ other, controller ] = configuredControllers(platform);
 
     t.after(() => void api.emit(APIEvent.SHUTDOWN));
@@ -440,7 +451,7 @@ describe("the platform's launch of its controllers", () => {
 
     answerProbe(t);
 
-    const { api, log, platform } = buildPlatform([], [ FIRST, SECOND ]);
+    const { api, log, platform } = buildPlatform([], [ FIRST, SECOND ], onReleasedHost());
     const [ controller, other ] = configuredControllers(platform);
 
     t.after(() => void api.emit(APIEvent.SHUTDOWN));
@@ -484,7 +495,7 @@ describe("the platform's launch of its controllers", () => {
   // Homebridge's listener voids what it is handed, so a stop it asked for first has no caller to read a rejection, and the line has to stand for that stop on its own.
   test("a stop that rejects after Homebridge asked first writes its line and floats nothing", async () => {
 
-    const { api, log, platform } = buildPlatform([], [FIRST]);
+    const { api, log, platform } = buildPlatform([], [FIRST], onReleasedHost());
     const [controller] = configuredControllers(platform);
 
     assert.ok(controller, "the entry carries an address and credentials, so a controller is constructed for it");
@@ -537,7 +548,7 @@ describe("the platform's launch of its controllers", () => {
 
     answerProbe(t);
 
-    const { api, log, platform } = buildPlatform([], [FIRST]);
+    const { api, log, platform } = buildPlatform([], [FIRST], onReleasedHost());
     const [controller] = configuredControllers(platform);
 
     t.after(() => void api.emit(APIEvent.SHUTDOWN));
@@ -827,17 +838,17 @@ describe("the restore sweep", () => {
 // camera decides its stack from that reading.
 describe("the platform's host check", () => {
 
-  test("a platform built over a host carrying the multi-tier camera stack reads the host check true and says so once, and one over the released HAP-NodeJS reads " +
+  test("a platform built over a host carrying the multi-tier camera stack reads the host check true and says so once, and one over a released host reads " +
     "it false and says nothing", () => {
 
     const carrying = buildPlatform([], undefined, { api: makeTierHost().api });
-    const released = buildPlatform([]);
+    const released = buildPlatform([], undefined, onReleasedHost());
     const told = (log: CapturingLog): number => log.entries.filter((line) => (line.level === "info") &&
       (line.message === "Homebridge supports native HomeKit streaming. HEVC cameras will use it.")).length;
 
     assert.equal(carrying.platform.carriesTierStack, true, "the stand-in host carries the stack");
     assert.equal(told(carrying.log), 1, "and the platform says once that native streaming is supported");
-    assert.equal(released.platform.carriesTierStack, false, "the released HAP-NodeJS does not");
+    assert.equal(released.platform.carriesTierStack, false, "a released host does not");
     assert.equal(told(released.log), 0, "and the platform says nothing of it");
   });
 });

@@ -3,10 +3,11 @@
  * timeshift-supervisor.ts: UniFi Protect timeshift buffer supervisor - the lifecycle authority for a camera's standing timeshift buffer.
  */
 import { CoalescingTask, HbpuAbortError, formatBps, formatErrorMessage } from "homebridge-plugin-utils";
-import { DELEGATE_LINES, RECORDING_AUDIO_STAND_IN, describeAudioFormat, recordingAdvertisementOf } from "./stream-delegate.ts";
+import { DELEGATE_LINES, RECORDING_AUDIO_STAND_IN, describeAudioFormat, readRecordingPause, recordingAdvertisementOf, recordingPauseCause,
+  writeRecordingPause } from "./stream-delegate.ts";
 import { HARDWARE_TRANSCODE_MARKER, PROTECT_TIMESHIFT_BUFFER_MAXDURATION } from "../settings.ts";
 import type { HomebridgePluginLogging, Nullable } from "homebridge-plugin-utils";
-import type { LivestreamAudioFormat, LivestreamVideoFormat } from "./stream-delegate.ts";
+import type { LivestreamAudioFormat, LivestreamVideoFormat, RecordingPause } from "./stream-delegate.ts";
 import type { CameraRecordingConfiguration } from "homebridge";
 import type { ChannelProfile } from "./resolution.ts";
 import type { LivestreamSubscription } from "./livestream.ts";
@@ -22,13 +23,6 @@ export interface RecordingDemand {
   config: CameraRecordingConfiguration | undefined;
   isRecording: boolean;
 }
-
-// The camera's current recording-deferral episode: "none" when no resolution narration is owed, and otherwise the origin captured at the moment the deferral opened.
-// An "expected" origin is a disruption the controller told us to expect - one the plugin induced, or one inside the settling tail of a reboot it observed - while an
-// "organic" origin is this one camera unexpectedly going away. The resolution fires much later - on the pass that finally re-establishes, by which time the
-// controller's phase has typically returned to running - so it cannot classify for itself. The single value therefore answers both questions the narration asks:
-// whether a resolution is owed (any origin at all) and which level it narrates at (which origin).
-type DeferralEpisode = "expected" | "none" | "organic";
 
 // Whether a candidate channel profile is the same buffer entry as another: the same channel, and the same lens when the candidate names one. The reconcile pass asks it
 // of the running profile, to tell a buffer already in the desired state, and of an adopted subscription's profile, to tell whether that subscription serves the entry
@@ -61,11 +55,13 @@ export class ProtectTimeshiftSupervisor {
   // same stream, so a start on that stream runs no check and keeps HBPU's refusal mark as it stands, while a start on another clears the mark and checks again. A
   // rebuilt streaming delegate constructs a fresh supervisor beside its fresh FFmpeg options, so this record and the mark it answers for begin and end together.
   private checkedStream: Nullable<LivestreamVideoFormat>;
-  // The deferral episode in flight. Opened when the deferral edge fires and closed only when the resolution actually narrates (recording has re-established) or the
-  // episode is explicitly ended (recording disabled) - it PERSISTS in between, never re-derived from live inputs, so a failed first post-online start cannot cost the
-  // later successful start its resumption narration. That persistence is why the edge-detect input below (wasDeferredOffline) stays a separate per-pass rolling
-  // comparison: a pass that clears the input because the camera came back must never be able to drop a resolution the episode still owes.
-  private deferralEpisode: DeferralEpisode;
+  // The deferral episode in flight: null when no resume line is owed, and otherwise the pause captured as the deferral opened or became the camera's, its cause and
+  // whether the controller expected the disruption, which tells how the pause and its resume read. Opened when the deferral edge fires and closed only when the resume
+  // actually narrates (recording has re-established) or the episode is explicitly ended (recording disabled) - it PERSISTS in between, never re-derived from live
+  // inputs, which keeps a failed first post-online start from costing the later successful start its resume, and the resume fires on a pass long after the disruption
+  // has passed, which is why the pause is captured rather than read. That persistence is why the edge-detect input below (wasDeferredOffline) stays a separate per-pass
+  // rolling comparison: a pass that clears the input because the camera came back must never be able to drop a resume the episode still owes.
+  private deferralEpisode: Nullable<RecordingPause>;
   // The pushed recording demand - the supervisor's input register, not a second source of truth. The recording delegate's _isRecording and recordingConfig fields
   // remain the single sources of truth for HAP intent; every mutation there pushes a fresh demand here through setRecordingDemand, so this register always mirrors
   // the delegate's state and the reconciler reads its inputs without reaching back into the delegate.
@@ -102,7 +98,7 @@ export class ProtectTimeshiftSupervisor {
     this.advertised = options.advertised;
     this.buffer = new ProtectTimeshiftBuffer(protectCamera, { signal: this.lifetime.signal });
     this.checkedStream = null;
-    this.deferralEpisode = "none";
+    this.deferralEpisode = null;
     this.demand = { config: undefined, isRecording: false };
     this.hasAcknowledgedRecording = false;
     this.hasReportedAudioFormatChange = false;
@@ -152,12 +148,32 @@ export class ProtectTimeshiftSupervisor {
     });
   }
 
-  // Whether the deferral episode in flight still owes its resolution narration. Every read of the episode's "is anything owed" question routes through here, so the
-  // comparison against the empty episode lives at exactly one site. Protected rather than private so a negative-control test can read it directly: the demand-disable
-  // reset's effect is not observable through a log, whose absence is coincidentally green whether or not the reset ran.
+  // Whether the deferral episode in flight still owes its resume, the projection of the episode a negative-control test reads. Protected rather than private so the
+  // test can read it directly: the demand-disable reset's effect is not observable through a log, whose absence is coincidentally green whether or not the reset ran.
+  // The pass that writes the resume reads the episode itself, since it needs the pause the episode carries.
   protected get deferralResolutionOwed(): boolean {
 
-    return this.deferralEpisode !== "none";
+    return this.deferralEpisode !== null;
+  }
+
+  /**
+   * Note that the controller's connection moved. A deferral the controller's absence opened whose camera reads offline once the controller is reachable again is the
+   * camera's from here: the controller's own return does not cover it, which is why the camera's pause is told then, at warn with its resume at info, or at debug where
+   * the controller expects the disruption, as it does through a reboot's settling tail. The camera calls this at each change of the controller's connection, whatever
+   * the camera's reachability, since a camera still offline runs no reconcile pass that would read it. A supervisor that has shut down tells nothing.
+   */
+  public noteConnectionChanged(): void {
+
+    if(this.lifetime.signal.aborted) {
+
+      return;
+    }
+
+    if((this.deferralEpisode?.cause === "controller") && (recordingPauseCause(this.protectCamera) === "camera")) {
+
+      this.deferralEpisode = readRecordingPause(this.protectCamera);
+      writeRecordingPause({ edge: "paused", log: this.log, pause: this.deferralEpisode });
+    }
   }
 
   // Push an updated recording demand and reconcile against it. The demand write and the per-episode resets are synchronous, so they land at the demand edge itself
@@ -172,9 +188,9 @@ export class ProtectTimeshiftSupervisor {
       // successful-start path, restoring the per-enable symmetry with the delegate's disable log.
       this.hasAcknowledgedRecording = false;
 
-      // Disabling also ends any deferral episode in flight, so drop the episode with the origin it captured. Otherwise a later re-enable could inherit a stale level and
-      // announce a resolution the disabled episode no longer owes. This stays symmetric with hasAcknowledgedRecording, reset here for the same reason.
-      this.deferralEpisode = "none";
+      // Disabling also ends any deferral episode in flight, so drop the episode with the cause it captured. Otherwise a later re-enable could inherit a stale cause and
+      // announce a resume the disabled episode no longer owes. This stays symmetric with hasAcknowledgedRecording, reset here for the same reason.
+      this.deferralEpisode = null;
     }
 
     // A pushed demand change is a genuine state change, so re-arm the selection-failure report: if the buffer still cannot find a valid profile after the change, the
@@ -262,8 +278,8 @@ export class ProtectTimeshiftSupervisor {
     }
 
     this.hasReportedAudioFormatChange = true;
-    this.log.info("This camera's livestream audio is now %s, while HomeKit Secure Video records at %s. Recordings transcode the audio to match; " +
-      "restart HBUP to let HomeKit learn the new format.", describeAudioFormat(current), describeAudioFormat(this.advertised));
+    this.log.info("HKSV: this camera's audio is now %s, and HomeKit expects %s. Transcoding the audio to match until HBUP restarts.", describeAudioFormat(current),
+      describeAudioFormat(this.advertised));
   }
 
   /* The reconcile pass the coalescing task runs, framed by the ownership of the subscription the camera's derivation handed on. The pass takes that subscription off
@@ -313,19 +329,13 @@ export class ProtectTimeshiftSupervisor {
 
     if(isDeferredOffline && !this.wasDeferredOffline) {
 
-      // The camera went offline while HomeKit asked us to record. Open the deferral episode: one write records both that its resolution narration is owed and whether the
-      // controller expected this disruption, so the resolution gates the same way the deferral did. The controller root owns that classification, so this deferral and
-      // the per-camera livestream narration agree on what a given blip means. An expected disruption is already covered by the controller-level narration and logs at
-      // debug; an organic single-camera offline is a genuine "we wanted to record but cannot" signal and stays at warn.
-      this.deferralEpisode = this.protectCamera.nvr.isDisruptionExpected ? "expected" : "organic";
-
-      if(this.deferralEpisode === "expected") {
-
-        this.log.debug(DELEGATE_LINES.recordingDeferred);
-      } else {
-
-        this.log.warn(DELEGATE_LINES.recordingDeferred);
-      }
+      // The camera became unreachable while HomeKit asked us to record. Open the deferral episode: one write records that its resume is owed, why the footage paused
+      // and whether the controller expects the disruption, which tells the resume the way the pause was told. A controller out of reach is told once by the controller,
+      // which leaves this camera's lines at debug; a camera offline while its controller is reachable is told at warn in the camera's words, and a controller the
+      // plugin can still vouch for whose connection is unhealthy, which no controller line tells, is told at warn in the controller's words. A pause inside a
+      // disruption the controller expects, a reboot's settling tail among them, is told at debug whatever its cause.
+      this.deferralEpisode = readRecordingPause(this.protectCamera);
+      writeRecordingPause({ edge: "paused", log: this.log, pause: this.deferralEpisode });
     }
 
     // Update the edge-detect input from live state. This is role 1 only: whether an opened deferral still owes its resolution lives in the persistent episode value, so
@@ -423,20 +433,13 @@ export class ProtectTimeshiftSupervisor {
     // The buffer is now running on the desired channel, whether it was already up or freshly started. Both the resumption close and the acknowledgment run here so the
     // standing-buffer common case (an enabling recording arm finding the buffer already running) narrates identically to a fresh start.
     //
-    // A recording that had been deferred-offline has now actually re-established. Close the story the deferral opened, at the level its captured origin warrants. This
-    // consults the PERSISTENT episode value, not the per-pass edge-detect input, so a first post-online start that failed does not lose the resolution - it fires on this
-    // pass, the one that finally re-established. An episode is only ever opened under a recording request, so this is inherently HKSV narration.
-    if(this.deferralResolutionOwed) {
+    // A recording that had been deferred-offline has now actually re-established. Close the story the deferral opened, as its captured pause tells it. This consults
+    // the PERSISTENT episode value, not the per-pass edge-detect input, so a first post-online start that failed does not lose the resume - it fires on this pass, the
+    // one that finally re-established. An episode is only ever opened under a recording request, so this is inherently HKSV narration.
+    if(this.deferralEpisode !== null) {
 
-      if(this.deferralEpisode === "expected") {
-
-        this.log.debug(DELEGATE_LINES.recordingResumed);
-      } else {
-
-        this.log.warn(DELEGATE_LINES.recordingResumed);
-      }
-
-      this.deferralEpisode = "none";
+      writeRecordingPause({ edge: "resumed", log: this.log, pause: this.deferralEpisode });
+      this.deferralEpisode = null;
     }
 
     // Acknowledge the HKSV recording configuration once per enable episode, now that the timeshift is actually running - and only for the recording arm, since a

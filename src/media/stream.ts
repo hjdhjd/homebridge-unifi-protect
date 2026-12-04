@@ -10,10 +10,10 @@ import { AudioRecordingCodecType, AudioStreamingCodecType, AudioStreamingSampler
 import type { CameraController, CameraControllerOptions, CameraStreamingDelegate, HAP, PrepareStreamCallback, PrepareStreamRequest, PrepareStreamResponse, Resolution,
   SnapshotRequest, SnapshotRequestCallback, StartStreamRequest, StreamRequestCallback, StreamingRequest } from "homebridge";
 import type { Clock, HomebridgePluginLogging, IpFamily, Nullable, PortReservation, RtpDemuxerHandle, StreamingProcess } from "homebridge-plugin-utils";
-import type { ControllerIdentity, StreamingDelegate, StreamingDelegateFactory } from "./stream-delegate.ts";
+import type { ControllerIdentity, SnapshotLivestream, StreamingDelegate, StreamingDelegateFactory } from "./stream-delegate.ts";
 import { DELEGATE_LINES, controllerIdentityOf, isCleanTalkbackStop, lightPackageFlashlight, recordingAdvertisementOf, streamingSamplerates } from "./stream-delegate.ts";
 import { HARDWARE_TRANSCODE_MARKER, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVE_VIEW_START_DEADLINE_MS,
-  PROTECT_PROBESIZE_OVERRIDE_MAX, PROTECT_PROBESIZE_OVERRIDE_PERMANENT_THRESHOLD, PROTECT_PROBESIZE_OVERRIDE_RESET_MS,
+  PROTECT_PROBESIZE_OVERRIDE_MAX, PROTECT_PROBESIZE_OVERRIDE_PERMANENT_THRESHOLD, PROTECT_PROBESIZE_OVERRIDE_RESET_MS, PROTECT_SEGMENT_RESOLUTION,
   PROTECT_TIMESHIFT_BUFFER_MAXDURATION } from "../settings.ts";
 import { resolveChannelRequest, resolveTranscodeDecision, resolveVideoEncoding } from "./stream-encode-policy.ts";
 import type { AdvertisedStreams } from "../devices/cameras/camera.ts";
@@ -599,7 +599,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
 
           if(!header) {
 
-            this.log.error("Live streaming aborted: the livestream API delivered its first segment before the initialization segment.");
+            this.log.error("The livestream stopped. The Protect controller sent video before the stream's setup data.");
             ffmpegStream.stdin.end();
 
             return;
@@ -615,7 +615,7 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
       }
     } catch(error) {
 
-      logLivestreamIterationError({ consumer: "Live streaming", error, log: this.log });
+      logLivestreamIterationError({ error, log: this.log, subject: "the livestream" });
 
       // The iterator terminated out-of-band (the subscription is disposed, no more segments will arrive). Ending FFmpeg's stdin lets the process wrap up cleanly
       // on its own schedule rather than waiting for its internal stall timeout to fire. There is no consumer-side reboot here - the live and HKSV-timeshift
@@ -1064,13 +1064,15 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
       // begins establishing in the background. We start consuming segments below within the same synchronous frame, before any asynchronous segment can be delivered.
       //
       // A live view is always active (no idle phase, unlike the timeshift's transmit toggle), so the recovery urgency closure is the constant active tolerance: the
-      // pool reconnects immediately on a stall because a HomeKit live view is latency-sensitive. The value only matters when the controller is unhealthy.
+      // pool reconnects immediately on a stall because a HomeKit live view is latency-sensitive. The value only matters when the controller is unhealthy. The request
+      // is marked bufferBacked, since it draws on the buffer's channel, which keeps it beside the buffer on the RTSP-debug feed under that debug option.
       //
-      // POOL-SHARING RULE: the unifi-protect library's pool sharing key includes segmentLength/chunkSize/timestamps. The live and HKSV-timeshift subscribers share
-      // ONE pooled session only because BOTH go through this same interface with the same defaults - the live call OMITS segmentLength, so the interface default
-      // (PROTECT_SEGMENT_RESOLUTION = 100) matches the timeshift's explicit 100. If either consumer's opts ever diverge, the session silently splits into two sockets
-      // (double controller load, broken self-heal/discontinuity coupling).
-      subscription = this.protectCamera.livestream(channelProfile, { signal: sessionInfo.abortController.signal, urgency: () => PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS });
+      // POOL-SHARING RULE: the unifi-protect library's pool sharing key includes segmentLength/chunkSize/timestamps/audio. The live, HKSV-timeshift and snapshot
+      // subscribers share ONE pooled session only because each goes through this same interface with the same defaults - the live call OMITS segmentLength, so the
+      // interface default (PROTECT_SEGMENT_RESOLUTION = 100) matches the explicit 100 the timeshift and the snapshot ask for. If any consumer's opts ever diverge, the
+      // session silently splits into two sockets (double controller load, broken self-heal/discontinuity coupling).
+      subscription = this.protectCamera.livestream(channelProfile, { bufferBacked: true, signal: sessionInfo.abortController.signal,
+        urgency: () => PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS });
 
       // Drive the segment iterator in the background, feeding FFmpeg through a frame feed over the writer.
       void this.consumeStreamSegments(ffmpegStream, subscription, this.createFrameFeed(segmentWriter), tsBuffer);
@@ -1510,6 +1512,18 @@ export class ProtectStreamingDelegate implements CameraStreamingDelegate, Stream
   public latestKeyframe(): SnapshotSource {
 
     return this.timeshift?.buffer.snapshotSource() ?? { kind: "empty" };
+  }
+
+  /* The livestream a snapshot opens when the standing buffer holds no fresh keyframe: the buffer's channel, or the channel the buffer starts on while it is down,
+   * asked as the buffer asks for it. That channel needs no RTSP, the snapshot shares the buffer's session while it establishes, and Video.Timeshift.Only decides a
+   * snapshot's quality as it decides the buffer's. The request declares no urgency, because the pool recovers a stalled session at the most urgent of its
+   * subscribers, and a snapshot must leave the buffer's recovery to the buffer.
+   */
+  public snapshotLivestream(): Nullable<SnapshotLivestream> {
+
+    const channelProfile = this.timeshift?.buffer.channelProfile ?? this.protectCamera.selectSubstrateChannel();
+
+    return channelProfile ? { channelProfile, options: { discardOnDispose: true, segmentLength: PROTECT_SEGMENT_RESOLUTION } } : null;
   }
 }
 

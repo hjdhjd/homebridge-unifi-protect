@@ -149,7 +149,7 @@ export const C5_WITNESS_CHANNELS: ProtectCameraChannelConfig[] = [
 ];
 
 // A synthetic regime with a disabled Medium channel: channel 1 is advertised and substrate-selectable like any other primary channel, because the livestream API serves
-// it regardless of the flag...only the RTSP-consuming views (the direct-RTSP selector and the RTSP snapshot source) exclude it. Exercises that split.
+// it regardless of the flag...only the RTSP-consuming views (the direct-RTSP selector and the MQTT RTSP topic) exclude it. Exercises that split.
 export const MIXED_RTSP_DISABLED_CHANNELS: ProtectCameraChannelConfig[] = [
 
   makeChannel({ fps: 30, height: 2160, id: 0, name: "High", width: 3840 }),

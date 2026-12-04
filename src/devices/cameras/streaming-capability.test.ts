@@ -293,7 +293,8 @@ describe("the streaming capability's recording-transmitting gate", () => {
  */
 describe("the derivation's recording-audio probe", () => {
 
-  const STAND_IN_LINE = "Unable to read this camera's livestream audio format before publishing it to HomeKit.";
+  const STAND_IN_LINE = "HKSV: unable to read this camera's audio format at startup. Event footage will use 16 kHz mono audio, transcoded to match, until HBUP " +
+    "restarts.";
 
   // A real camera under the given options, its construction started but not settled, so a row can land an event before the derivation finishes, plus the handles the
   // rows read. The configure hook runs before construction, with the accessory, so a row can seed what a restart restores from the accessory cache.

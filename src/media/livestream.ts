@@ -4,15 +4,18 @@
  *
  * This module is the thin plugin-owned boundary onto the unifi-protect library's pooled livestream. The library owns the livestream protocol entirely - the websocket,
  * decode, pooling, recovery, the fMP4 Segment shape, and the subscription lifecycle state. The plugin owns only the HomeKit projection: the minimal subscription surface
- * its FFmpeg consumers (the live streaming delegate and the HKSV timeshift buffer) actually depend on, and the RTSP-debug variant of that same surface.
+ * its FFmpeg consumers (the live streaming delegate, the HKSV timeshift buffer and a snapshot's short livestream) actually depend on, and the RTSP-debug variant of
+ * that same surface.
  *
  * This module holds:
  *
  *   - LivestreamSubscription: the plugin-owned interface (dependency inversion). The unifi-protect library's pooled subscription class and the RTSP-debug adapter
  *     below are interchangeable implementations behind it. The camera interface (ProtectCamera.livestream) returns this type.
  *   - RtspLivestreamSubscription: the RTSP-debug adapter, a pure-FFmpeg plugin concern that produces the same Segment stream behind the same interface.
- *   - logLivestreamIterationError: the shared classification and logging for errors thrown from a livestream subscription iterator, used by every consumer.
- *   - selfHealLivestream: the shared rule that reboots a camera whose livestream the recovery policy gave up on, used by every consumer that holds a stream open.
+ *   - logLivestreamIterationError: the shared classification and logging for errors thrown from a livestream subscription iterator, used by every consumer that owns
+ *     its stream. A snapshot that joins a stream for a moment leaves the telling to that stream's owner.
+ *   - selfHealLivestream: the shared rule that reboots a camera whose livestream the recovery policy gave up on, used by every consumer that owns a stream it holds
+ *     open.
  */
 import type { FMp4AudioTarget, FfmpegOptions, HomebridgePluginLogging, LivestreamProcess, LivestreamProcessFactory } from "homebridge-plugin-utils";
 import type { LivestreamInit, LivestreamSubscriptionState, Segment } from "unifi-protect";
@@ -219,26 +222,32 @@ export class RtspLivestreamSubscription implements LivestreamSubscription {
 }
 
 /**
- * Shared classification and logging for errors thrown from a livestream subscription iterator. Used by every consumer so the handling lives in one place.
- * `consumer` is the subject of the log sentence (e.g. "Timeshift buffer", "Live streaming"). The typed iterator errors from the unifi-protect library carry a known
- * meaning we phrase for the user rather than surfacing as an unexpected failure: a codec change is a benign, self-correcting restart, an exhausted recovery episode
- * is the give-up the pool throws after repeated reconnect failures, and the terminals of a stream that asks for Opus - no direct address to reach the stream by,
- * audio in a codec other than the one asked for, a socket with no way to ask for Opus - are each a configuration the controller answers the same way every time.
+ * What a livestream iterator's error is told of: the livestream a view or a recording reads, or the timeshift buffer the camera keeps.
+ */
+export type LivestreamSubject = "the livestream" | "the timeshift buffer";
+
+/**
+ * Shared classification and logging for errors thrown from a livestream subscription iterator. Used by every consumer that owns its stream so the handling lives in
+ * one place, each sentence telling what happened to the subject and, in a sentence of its own, why. The typed iterator errors from the unifi-protect library carry a
+ * known meaning we phrase for the user rather than surfacing as an unexpected failure: a codec change is a benign, self-correcting restart, an exhausted recovery
+ * episode is the give-up the pool throws after repeated reconnect failures, and the terminals of a stream that asks for Opus - no direct address to reach the stream
+ * by, audio in a codec other than the one asked for, a socket with no way to ask for Opus - are each a configuration the controller answers the same way every time.
  * Everything else is genuinely unexpected and logged with the error for diagnosis.
  *
- * @param options.consumer - The subject of the log sentence.
- * @param options.error - The error thrown from the iterator.
- * @param options.log - The logger to write to.
+ * @param options.error   - The error thrown from the iterator.
+ * @param options.log     - The logger to write to.
+ * @param options.subject - What stopped or restarts, as the sentence names it.
  */
-export function logLivestreamIterationError(options: { consumer: string; error: unknown; log: HomebridgePluginLogging }): void {
+export function logLivestreamIterationError(options: { error: unknown; log: HomebridgePluginLogging; subject: LivestreamSubject }): void {
 
-  const { consumer, error, log } = options;
+  const { error, log, subject } = options;
+  const opening = subject.charAt(0).toUpperCase() + subject.slice(1);
 
   // A codec change is the controller renegotiating the stream format mid-flight. The pool tears the session down and re-establishes it on the new codec, so this
   // is an expected, self-correcting restart rather than a failure.
   if(error instanceof ProtectCodecChangeError) {
 
-    log.info(consumer + " is restarting because the livestream video format changed.");
+    log.info("The camera's video format changed. Restarting " + subject + ".");
 
     return;
   }
@@ -247,7 +256,7 @@ export function logLivestreamIterationError(options: { consumer: string; error: 
   // camera), so we tell the user the stream could not be recovered rather than dumping an unexpected error.
   if(error instanceof ProtectLivestreamUnavailableError) {
 
-    log.warn(consumer + " could not be recovered after repeated attempts.");
+    log.warn(opening + " could not be recovered after repeated attempts.");
 
     return;
   }
@@ -256,7 +265,7 @@ export function logLivestreamIterationError(options: { consumer: string; error: 
   // none, or one that cannot be used, answers every retry the same way, and we say what is missing rather than report an unexpected failure.
   if(error instanceof ProtectLivestreamRouteError) {
 
-    log.error(consumer + " stopped because the Protect controller offered no usable direct address for this camera's livestream with its audio.");
+    log.error(opening + " stopped. The Protect controller offered no usable direct address for this camera's livestream with its audio.");
 
     return;
   }
@@ -264,7 +273,7 @@ export function logLivestreamIterationError(options: { consumer: string; error: 
   // The controller kept sending the stream's audio in a codec other than the one we asked for, and the stream ended rather than carry audio it was not asked for.
   if(error instanceof ProtectLivestreamAudioError) {
 
-    log.error(consumer + " stopped because the Protect controller sent this camera's audio in a format other than the one requested.");
+    log.error(opening + " stopped. The Protect controller sent this camera's audio in a format other than the one requested.");
 
     return;
   }
@@ -272,12 +281,12 @@ export function logLivestreamIterationError(options: { consumer: string; error: 
   // The livestream connection had no way to ask the controller for the audio codec, which no retry changes.
   if(error instanceof ProtectConfigurationError) {
 
-    log.error(consumer + " stopped because the livestream connection could not request this camera's audio format: %s.", formatErrorMessage(error));
+    log.error(opening + " stopped. The livestream connection could not request this camera's audio format: %s.", formatErrorMessage(error));
 
     return;
   }
 
-  log.error(consumer + " iteration terminated unexpectedly: %s.", formatErrorMessage(error));
+  log.error(opening + " stopped unexpectedly: %s.", formatErrorMessage(error));
 }
 
 /**
@@ -286,8 +295,8 @@ export function logLivestreamIterationError(options: { consumer: string; error: 
  * drowning controller waits indefinitely without ever giving up, so this is never reached for an overloaded controller). When that give-up arrives, self-healing is
  * enabled, the camera is reachable, and we are not tearing the controller down ourselves, we reboot the camera to reset its livestream endpoint. The consumer
  * re-establishes its stream once the camera comes back online, so there is nothing to resubscribe here. The reboot is naturally rate-limited: each successful
- * re-establish resets the pool's attempt counter to zero, so a flapping camera cannot reboot in a tight loop. Every consumer that holds a stream open reads this one
- * rule, and a camera heals the same way whichever of its streams gave up.
+ * re-establish resets the pool's attempt counter to zero, so a flapping camera cannot reboot in a tight loop. Every consumer that owns a stream it holds open reads
+ * this one rule, and a camera heals the same way whichever of its streams gave up.
  *
  * @param options       - Self-heal inputs.
  * @param options.error - The error the livestream iterator ended with.

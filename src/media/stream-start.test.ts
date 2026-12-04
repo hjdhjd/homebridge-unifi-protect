@@ -620,6 +620,19 @@ describe("a live view's start - the command, the process's init and HomeKit's an
     await endLiveView(rig);
   });
 
+  // The buffer and a buffer-backed view each draw on the buffer's channel, so each marks its livestream request bufferBacked, the mark the RTSP-debug option reads
+  // to serve each of them from the camera's RTSP stream.
+  test("a buffer-backed view and the buffer it draws on each mark their livestream request bufferBacked", async () => {
+
+    const rig = await arrangeLiveView({ input: "buffer", transcode: false });
+
+    await startLiveView(rig);
+
+    assert.deepEqual(rig.host.livestreamCalls.map(({ opts }) => opts?.bufferBacked), [ true, true ], "the buffer's request and the view's each carry the mark");
+
+    await endLiveView(rig);
+  });
+
   test("no kind's command carries -ss", async () => {
 
     for(const kind of KINDS) {

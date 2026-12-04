@@ -4,13 +4,13 @@
  *
  * The fragment builders and livestream doubles feed a REAL timeshift buffer, so a defect in one would be read as a parser or recovery bug in the code under test. These
  * rows hold the helpers to what they claim: fragments the production keyframe parse accepts and rejects, a controllable subscription whose segments, establishment,
- * init segment, state, and disposal a recovery test steers, a splitter whose halves are the fragment's own, and a teardown that ends every streaming process and
- * one-shot run double a row left running.
+ * init segment, state, and disposal a recovery test steers, the camera host's binding of a caller's signal to the subscription it hands out, a splitter whose halves
+ * are the fragment's own, and a teardown that ends every streaming process and one-shot run double a row left running.
  */
 import { TestExecProcessFactory, TestStreamingProcessFactory, expectAt, settle } from "homebridge-plugin-utils/testing";
 import { describe, test } from "node:test";
-import { endPendingProcesses, makeControllableLivestreamDouble, makeKeyframeFragment, makeLivestreamSubscriptionDouble, makeMediaSegment, makeNonKeyframeFragment,
-  splitFragment } from "./testing.helpers.ts";
+import { endPendingProcesses, makeChannelProfile, makeControllableLivestreamDouble, makeKeyframeFragment, makeLivestreamSubscriptionDouble, makeMediaSegment,
+  makeNonKeyframeFragment, makeTestCameraHost, splitFragment } from "./testing.helpers.ts";
 import type { FfmpegProcessExitInfo } from "homebridge-plugin-utils";
 import type { Segment } from "unifi-protect";
 import { TestStreamingDelegate } from "../testing.helpers.ts";
@@ -201,6 +201,44 @@ describe("harness growth: the timeshift behavior doubles", () => {
     await double[Symbol.asyncDispose]();
 
     assert.equal(double.disposed, true, "dispose records disposed");
+  });
+
+  // The pool settles a subscription's pending establishment false the moment the subscription ends, so the double's deferred establishment does too: a dispose
+  // before the release answers the waiting ask false, and an ask after the dispose answers false at once.
+  test("makeControllableLivestreamDouble's deferred whenEstablished settles false on dispose, and answers false once disposed", async () => {
+
+    const double = makeControllableLivestreamDouble({ deferEstablishment: true });
+    const pending = double.whenEstablished();
+
+    await double[Symbol.asyncDispose]();
+
+    assert.equal(await pending, false, "a dispose settles the pending establishment false");
+    assert.equal(await double.whenEstablished(), false, "and an ask after the dispose answers false");
+  });
+
+  // The pool binds each subscription to its caller's signal, so the host's livestream does too: the caller's abort disposes the subscription it was handed, and a
+  // signal already aborted disposes it at once.
+  test("the host's livestream disposes the subscription it hands out as the caller's signal aborts, and at once for a signal already aborted", () => {
+
+    const { controller, host } = makeTestCameraHost();
+    const bound = makeControllableLivestreamDouble();
+    const preAborted = makeControllableLivestreamDouble();
+    const caller = new AbortController();
+
+    host.livestreamSubscriptions.push(bound, preAborted);
+    host.livestream(makeChannelProfile(host), { signal: caller.signal });
+
+    assert.equal(bound.disposed, false, "the subscription stands while its caller's signal does");
+
+    caller.abort();
+
+    assert.equal(bound.disposed, true, "the caller's abort disposed it");
+
+    host.livestream(makeChannelProfile(host), { signal: AbortSignal.abort() });
+
+    assert.equal(preAborted.disposed, true, "a signal already aborted disposes it at once");
+
+    controller.abort();
   });
 });
 

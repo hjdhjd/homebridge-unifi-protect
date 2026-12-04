@@ -11,22 +11,26 @@
  *
  * Every camera, channel and stream here is invented.
  */
-import type { CameraSourceState, OperatingModeField } from "@homebridge/hap-nodejs";
+import type { CameraControllerCapabilitiesOptions, CameraProblem, CameraRecordingEnd, CameraRecordingStart, CameraSourceState, CameraVideoQuality, CameraVideoTier,
+  OperatingModeField, TierStream } from "@homebridge/hap-nodejs";
 import type { ControllableLivestreamDouble, TestCameraHost } from "./testing.helpers.ts";
 import { DELEGATE_LINES, recordingLength } from "./stream-delegate.ts";
-import { PROTECT_HKSV_PREBUFFER, PROTECT_KEYFRAME_STALE_AGE, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS } from "../settings.ts";
+import { PROTECT_HKSV_PREBUFFER, PROTECT_KEYFRAME_STALE_AGE, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS,
+  PROTECT_TIER_REFUSAL_RESET_MS } from "../settings.ts";
 import { ProtectTierDelegate, TIER_LINES, TierSnapshotUnavailableError } from "./stream-tier.ts";
-import { REAL_TIER_STACK_SKIP, TestTierStream, cameraControllerOptions, hap, makeTierHost, talkbackPacket } from "../testing.helpers.ts";
+import { REAL_TIER_STACK_SKIP, TestTierStream, cameraControllerOptions, hap, makeTierHost, settledTierRecording, talkbackPacket } from "../testing.helpers.ts";
+import { TIER_RECORDER_CHANNEL, describeTierSensor } from "./stream-tier-policy.ts";
 import type { TestClock, TestLogEntry } from "homebridge-plugin-utils/testing";
 import type { TestTierController, TestTierHost } from "../testing.helpers.ts";
 import { afterEach, describe, test } from "node:test";
 import { expectAt, formatLogEntry, logCount, settle } from "homebridge-plugin-utils/testing";
 import { makeControllableLivestreamDouble, makeKeyframeFragment, makeMediaSegment, makeTestCameraHost } from "./testing.helpers.ts";
 import type { AdvertisedStreams } from "../devices/cameras/camera.ts";
+import { HDSProtocolSpecificErrorReason } from "homebridge-plugin-utils";
+import type { Nullable } from "homebridge-plugin-utils";
 import type { ProtectCameraChannelConfig } from "unifi-protect";
 import { ProtectLivestreamUnavailableError } from "unifi-protect";
 import { ProtectReservedNames } from "../types.ts";
-import { TIER_RECORDER_CHANNEL } from "./stream-tier-policy.ts";
 import type { TestProtectNvr } from "../nvr/testing.helpers.ts";
 import type { TierSelection } from "./stream-tier-policy.ts";
 import assert from "node:assert/strict";
@@ -34,13 +38,28 @@ import diagnosticsChannel from "node:diagnostics_channel";
 import { makeCameraConfig } from "../devices/testing.helpers.ts";
 import { makeChannel } from "../camera.fixtures.ts";
 
-// The invented channels every delegate here describes, each of its own size, which rank by size into the tiers with the largest one recorded.
+// The invented channels every delegate here describes, each of its own size, which rank by size into the tiers, each recorded, with the largest one served at the
+// catalog's defaults.
 const CHANNELS: ProtectCameraChannelConfig[] = [
 
   { ...makeChannel({ fps: 30, height: 1080, id: 0, name: "High", width: 1920 }), bitrate: 4000000 },
   { ...makeChannel({ fps: 25, height: 720, id: 1, name: "Medium", width: 1280 }), bitrate: 1500000 },
   { ...makeChannel({ fps: 15, height: 360, id: 2, name: "Low", width: 640 }), bitrate: 300000 }
 ];
+
+// The catalog's default offer with the timeshift list naming High, the best channel, which keeps High running, buffered and served, with the prebuffer stated, and
+// records Medium and Low on demand. A row about a camera buffering its served tier stands it in place of the catalog's default selection, which keeps nothing running.
+const TIMESHIFTED: TierSelection = { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: ["HIGH"] };
+
+// The acknowledgment a camera buffering its served High writes, led by the film frames, in the owner's words, and the stretch of it every acknowledgment of
+// recording from High carries, marked or not, which a row counts acknowledgments by.
+const TIMESHIFTED_ACKNOWLEDGMENT = "HKSV: \u{1F39E}\u{FE0F} High [HEVC], event footage at 1920x1080@30fps, 4 Mbps.";
+const HIGH_ACKNOWLEDGED = "High [HEVC], event footage at";
+
+// The owner's wording for the lines told by a cause, written out here rather than read from the delegate's own constants, which makes a wrong word there fail a row.
+const FOOTAGE_UNAVAILABLE = "HKSV: unable to provide event footage. ";
+const SNAPSHOTS_REFUSED = "HomeKit snapshot requests are being refused: ";
+const STREAM_REFUSED = "Unable to send the livestream to HomeKit: HomeKit could not use its video. Ending the video streaming sessions using it.";
 
 // What a row holds of one delegate it built: the delegate, the stand-in controller it built, the host and its context, and the captured log.
 interface BuiltDelegate {
@@ -69,13 +88,15 @@ afterEach(() => {
 
 // The stand-in host and a camera host over it, with the motion sensor the stack needs, an HEVC record with a microphone, and audio on. A row that asks for it stands
 // an occupancy sensor beside the motion sensor, and a row that asks for two-way audio stands the hint a camera with a speaker derives, with the direct option's hint
-// beside it where the row asks for that. A row that makes a stream-quality selection of its own stands it in place of the catalog's default one.
-function makeHost(options: { features?: string[]; isDark?: boolean; isPackage?: boolean; motionSensor?: boolean; occupancySensor?: boolean;
-  selection?: TierSelection; twoWay?: "direct" | "relayed"; userOptions?: string[]; } = {}): Omit<BuiltDelegate, "control" | "delegate"> &
+// beside it where the row asks for that. A row that makes a stream-quality selection of its own stands it in place of the catalog's default one, and a row that
+// stands channels of its own has the camera carry and derive them in place of the invented ones.
+function makeHost(options: { channels?: ProtectCameraChannelConfig[]; features?: string[]; isDark?: boolean; isPackage?: boolean; motionSensor?: boolean;
+  occupancySensor?: boolean; selection?: TierSelection; twoWay?: "direct" | "relayed"; userOptions?: string[]; } = {}): Omit<BuiltDelegate, "control" | "delegate"> &
   { derived: AdvertisedStreams } {
 
   const tier = makeTierHost();
   const { accessory, clock, controller: abort, host, logEntries, nvr } = makeTestCameraHost({ api: tier.api, userOptions: options.userOptions });
+  const channels = options.channels ?? CHANNELS;
   const features = options.features ?? ["Audio"];
 
   if(options.motionSensor ?? true) {
@@ -98,10 +119,10 @@ function makeHost(options: { features?: string[]; isDark?: boolean; isPackage?: 
   host.hints.twoWayAudio = options.twoWay !== undefined;
   host.hints.twoWayAudioDirect = options.twoWay === "direct";
   host.hints.tierSelection = options.selection ?? host.hints.tierSelection;
-  host.ufp = { ...makeCameraConfig({ channels: CHANNELS, featureFlags: { hasMic: true }, videoCodec: "h265" }), isDark: options.isDark ?? false };
+  host.ufp = { ...makeCameraConfig({ channels, featureFlags: { hasMic: true }, videoCodec: "h265" }), isDark: options.isDark ?? false };
   host.videoCodecName = "HEVC";
 
-  const profiles = CHANNELS.map((channel) => ({ channel, name: channel.name, resolution: [ channel.width, channel.height, channel.fps ] as [number, number, number],
+  const profiles = channels.map((channel) => ({ channel, name: channel.name, resolution: [ channel.width, channel.height, channel.fps ] as [number, number, number],
     url: "rtsps://tier.test/" + channel.id.toString() }));
 
   return { abort, clock, derived: { audioFormat: null, probe: null, profiles, resolutions: profiles.map(({ resolution }) => resolution) }, host, logEntries, nvr,
@@ -135,6 +156,20 @@ function demandWithFeed(target: BuiltDelegate, tierId: number): { feed: Controll
 function segment(discontinuity = false): ReturnType<typeof makeMediaSegment> {
 
   return makeMediaSegment(makeKeyframeFragment(), { discontinuity });
+}
+
+// Every line in a run of entries, each with its level, as a row reads what a problem wrote.
+function problemLines(entries: readonly TestLogEntry[]): string[][] {
+
+  return entries.map((entry) => [ entry.level, formatLogEntry(entry) ]);
+}
+
+// Every ended-early line written above debug, each with its level, whichever outcome wrote it.
+function endedEarlyLines(entries: readonly TestLogEntry[]): string[][] {
+
+  const markers = [ "ended early", "stopped sending event footage", "unable to finish sending event footage" ];
+
+  return problemLines(entries).filter(([ level, line ]) => (level !== "debug") && markers.some((marker) => line?.includes(marker)));
 }
 
 // The rendered lines at a level that contain a substring.
@@ -209,21 +244,26 @@ describe("the tier delegate's construction", () => {
 
   test("it subscribes to the camera's problems, builds the controller from the camera's description, and states the source", () => {
 
-    const { control, delegate, host, tier } = buildDelegate();
+    const { control, delegate, host, tier } = buildDelegate({ selection: TIMESHIFTED });
     const options = control.options;
+    const recording = options?.cameraCapabilities.recording;
 
-    assert.ok(options, "the controller was built for the stack");
+    assert.ok(options && (recording !== undefined) && (recording !== false), "the controller was built for the stack, with recording options");
+    assert.equal("mode" in recording, false, "which name no recording mode, HAP-NodeJS reading each tier's supply from its tiers and the prebuffer");
     assert.equal(tier.problemSubscribers(host.accessory.UUID), 1, "the problems channel holds the delegate's subscription");
     assert.equal(options.cameraCapabilities.streaming.delegate, delegate, "the stack streams through the delegate");
     assert.deepEqual(options.cameraCapabilities.videoSensors[0]?.tiers.map(({ id }) => id), [ 0, 1, 2 ], "one tier for each channel, ranked by size");
-    assert.equal(options.cameraCapabilities.recording?.prebuffer, PROTECT_HKSV_PREBUFFER, "a recording reaches back the stack's prebuffer");
+    assert.deepEqual(options.cameraCapabilities.videoSensors.map(({ uuid }) => uuid), [recording.sensorUUID], "the recording options name the camera's sensor");
+    assert.deepEqual(recording.tiers, [ { id: 0 }, { id: 1, onDemand: true }, { id: 2, onDemand: true } ],
+      "and every tier, the timeshifted High buffered and Medium and Low on demand");
+    assert.equal(recording.prebuffer, PROTECT_HKSV_PREBUFFER, "a recording reaches back the stack's prebuffer on a buffered tier");
     assert.equal(PROTECT_HKSV_PREBUFFER, 5000, "which is HAP-NodeJS's own default");
     assert.equal(options.sensors?.motion, host.accessory.getService(tier.hap.Service.MotionSensor), "the stack holds the accessory's motion sensor");
 
-    const shouldRecord = options.cameraCapabilities.recording.shouldRecord;
+    const shouldRecord = recording.shouldRecord;
 
     assert.ok(shouldRecord, "the recording options carry the plugin's recording switch");
-    const start = { sensorUUID: "sensor", streamId: 1, tierId: 0 };
+    const start = { sensorUUID: "sensor", streamId: 1, tierIds: [ 0, 1, 2 ] as const };
 
     assert.equal(shouldRecord(start), true, "a camera records while its recording switch is on");
 
@@ -283,29 +323,281 @@ describe("the tier delegate's construction", () => {
     motionless.abort.abort();
   });
 
-  test("a problem reaches the camera's log on a later microtask at its level, and a snapshot with no source is written at debug", async () => {
+  // A camera with no channel enabled describes a sensor with no tier, which HAP-NodeJS refuses with a TypeError, and the camera answers the refusal by falling back
+  // to the single-tier camera stack.
+  test("a description with no tier is refused by the stack, and the constructor releases the problems subscription", () => {
+
+    const { derived, ...context } = makeHost();
+    const disabled = { ...derived, profiles: derived.profiles.map((profile) => ({ ...profile, channel: { ...profile.channel, enabled: false } })) };
+
+    assert.throws(() => new ProtectTierDelegate(context.host, disabled), { constructor: TypeError, message: /are missing or empty/ },
+      "the stack refuses a sensor with no tier with HAP-NodeJS's TypeError");
+    assert.equal(context.tier.problemSubscribers(context.host.accessory.UUID), 0, "and the subscription is released");
+
+    context.abort.abort();
+  });
+
+  /* The stand-in settles the tiers a camera records from its recording option as HAP-NodeJS does: the tiers the option names, or every tier of the sensor where it
+   * names none, refusing a sensor with no tier and two recorded tiers of one quality with a TypeError. Each demand reads recorded exactly where the camera records its
+   * tier, and its reason is kept running for a buffered recorded tier and a tier marked to keep running, a recording's for a recorded tier on demand, and a view's
+   * otherwise, though the delegate reads no demand's reason.
+   */
+  test("the stand-in records the tiers the option names, or every tier, refuses a sensor with no tier and two recorded tiers of one quality, and reads each " +
+    "demand's reason", () => {
+
+    const { api, hap: tierHap } = makeTierHost();
+    const { HIGH, LOW, MEDIUM } = tierHap.CameraVideoQuality;
+    const delegate = { tierDemandStarted: (): void => undefined } as unknown as CameraControllerCapabilitiesOptions["cameraCapabilities"]["streaming"]["delegate"];
+    const motion = new tierHap.Service.MotionSensor("Stand-in Camera");
+    const sensorTier = (id: number, quality: CameraVideoQuality, keepRunning = false): CameraVideoTier => ({ bitrate: 1000, frameRate: 30, height: 720, id, quality,
+      width: 1280, ...(keepRunning ? { keepRunning } : {}) });
+    const build = (tiers: CameraVideoTier[], recording?: CameraControllerCapabilitiesOptions["cameraCapabilities"]["recording"]): TestTierController => {
+
+      const options: CameraControllerCapabilitiesOptions = { cameraCapabilities: { recording, snapshot: async (): Promise<Buffer> => Promise.resolve(Buffer.alloc(0)),
+        streaming: { delegate }, videoSensors: [{ audio: { bitrate: 64 }, dimensions: { height: 720, width: 1280 }, intent: tierHap.CameraSensorIntent.MAIN, tiers,
+          uuid: "00000000-0000-4000-8000-000000000009" }] }, sensors: { motion } };
+
+      return new api.hap.CameraController(options) as unknown as TestTierController;
+    };
+    const refused = (message: RegExp): { constructor: TypeErrorConstructor; message: RegExp } => ({ constructor: TypeError, message });
+
+    assert.throws(() => build([]), refused(/are missing or empty/), "a sensor with no tier is refused");
+    assert.throws(() => build([ sensorTier(0, HIGH), sensorTier(1, HIGH) ]), refused(/share one quality/), "and so are two tiers of one quality recorded by default");
+    assert.throws(() => build([ sensorTier(0, HIGH), sensorTier(1, HIGH) ], { tiers: [ { id: 0 }, { id: 1 } ] }), refused(/share one quality/),
+      "and two of one quality the option names");
+
+    const control = build([ sensorTier(0, HIGH, true), sensorTier(1, HIGH, true), sensorTier(2, MEDIUM), sensorTier(3, LOW) ],
+      { prebuffer: PROTECT_HKSV_PREBUFFER, tiers: [ { id: 0 }, { id: 2, onDemand: true } ] });
+
+    assert.deepEqual([ 0, 1, 2, 3 ].map((id) => control.demand(id)).map(({ reason, tier: { recorded } }) => [ recorded, reason ]), [ [ true, "keepRunning" ],
+      [ false, "keepRunning" ], [ true, "recording" ], [ false, "view" ] ], "a buffered recorded tier and a marked one are kept running, a recorded tier on demand is " +
+      "a recording's, and every other demand a view's, each recorded exactly where the option names it");
+    assert.deepEqual(build([ sensorTier(0, HIGH), sensorTier(1, MEDIUM) ]).demand(1).tier.recorded, true, "and every tier is recorded where the option names none");
+  });
+
+  test("a problem reaches the camera's log on a later microtask in HBUP's words at its level, and a snapshot with no source is written at debug", async () => {
 
     const { host, logEntries, tier } = buildDelegate();
     const uuid = host.accessory.UUID;
+    const raisedAt = logEntries.length;
 
-    tier.raiseProblem({ accessoryUUID: uuid, kind: "tier-stalled", level: "warning", sensorUUID: "sensor", sentence: "The invented tier stalled.", tierId: 0 });
+    tier.raiseProblem({ accessoryUUID: uuid, kind: "stream-fault", level: "warning", sensorUUID: "sensor", sentence: "The invented stream carried a fault.", tierId: 0 });
 
-    assert.equal(logCount(logEntries, "warn", "The invented tier stalled."), 0, "nothing is written in the turn the problem is raised");
+    assert.equal(logCount(logEntries, "warn", TIER_LINES.problemStreamFault), 0, "nothing is written in the turn the problem is raised");
 
     await settle();
 
-    assert.equal(logCount(logEntries, "warn", "The invented tier stalled."), 1, "a warning is written at warn");
+    assert.deepEqual(problemLines(logEntries.slice(raisedAt)), [ [ "warn", TIER_LINES.problemStreamFault ], [ "debug", "The invented stream carried a fault." ] ],
+      "a warning is written in HBUP's words at warn, and HAP-NodeJS's sentence follows at debug");
 
-    tier.raiseProblem({ accessoryUUID: uuid, kind: "stream-failed", level: "error", sensorUUID: "sensor", sentence: "The invented stream failed.", tierId: 0 });
+    const mark = logEntries.length;
+
     tier.raiseProblem({ accessoryUUID: uuid, error: new TierSnapshotUnavailableError(), kind: "plugin-failure", level: "error",
       sentence: "The invented snapshot failed." });
     tier.raiseProblem({ accessoryUUID: "another-camera", kind: "store-full", level: "error", sensorUUID: "sensor", sentence: "Another camera's problem." });
     await settle();
 
-    assert.equal(logCount(logEntries, "error", "The invented stream failed."), 1, "an error is written at error");
-    assert.equal(logCount(logEntries, "debug", "The invented snapshot failed."), 1, "a snapshot with no source is written at debug");
-    assert.equal(logCount(logEntries, "error", "The invented snapshot failed."), 0, "and at no other level");
-    assert.equal(lines(logEntries, "error", "Another camera's problem.").length, 0, "another camera's problem is not this camera's");
+    assert.deepEqual(problemLines(logEntries.slice(mark)), [[ "debug", "The invented snapshot failed." ]],
+      "a snapshot with no source is written at debug alone, and another camera's problem is not this camera's");
+  });
+});
+
+/* Every kind of camera problem the stack raises reaches the camera's log once in the form its kind is told in: a tier's outage at debug alone in HAP-NodeJS's
+ * sentence, a failed stream and a recording problem by their cause, and every other kind in HBUP's sentence at the problem's level with HAP-NodeJS's after it at
+ * debug. A failure that carries an error names it, and one raised without its error closes its sentence where the error would stand, never on an undefined. A kind
+ * this build does not know, and a recording problem's cause it does not know, is written in HAP-NodeJS's sentence at its level. Every problem here is invented.
+ */
+describe("the tier delegate's problem lines", () => {
+
+  // Each kind told whatever its cause, at the level a row raises it at, with the line HBUP writes for it, or null where HAP-NodeJS's sentence is written at debug
+  // alone.
+  const KINDS: { kind: CameraProblem["kind"]; level: CameraProblem["level"]; line: Nullable<string> }[] = [
+
+    { kind: "buffer-trimmed", level: "warning", line: TIER_LINES.problemBufferTrimmed },
+    { kind: "segment-over-cap", level: "warning", line: TIER_LINES.problemSegmentOverCap },
+    { kind: "store-full", level: "warning", line: TIER_LINES.problemStoreFull },
+    { kind: "stream-fault", level: "error", line: TIER_LINES.problemStreamFault },
+    { kind: "tier-failed", level: "warning", line: null },
+    { kind: "tier-resumed", level: "warning", line: null },
+    { kind: "tier-stalled", level: "warning", line: null },
+    { kind: "upload-failed", level: "error", line: TIER_LINES.problemUploadFailed },
+    { kind: "upload-refused", level: "warning", line: TIER_LINES.problemUploadRefused },
+    { kind: "value-refused", level: "warning", line: TIER_LINES.problemValueRefused },
+    { kind: "view-failed", level: "warning", line: TIER_LINES.problemViewFailed }
+  ];
+
+  /* Each cause of the kinds told by their cause, every one raised at error, which makes each level below the owner's wording's rather than the problem's, with the
+   * level and line HBUP writes for it, or null where HAP-NodeJS's sentence is written at debug alone. A row that names no cause is a timed-out recording that had
+   * sent a media segment, and the invented cause is a failed stream's cause this build does not know.
+   */
+  const CAUSES: { cause?: string; kind: "recording-declined" | "recording-timed-out" | "stream-failed"; written: Nullable<readonly [ "info" | "warn", string ]> }[] = [
+
+    { cause: "buffer-filling", kind: "recording-declined", written: [ "warn", FOOTAGE_UNAVAILABLE + "The camera's footage was not ready yet." ] },
+    { cause: "undecodable-keyframe", kind: "recording-declined", written: [ "warn", FOOTAGE_UNAVAILABLE + "The camera's video could not be decoded." ] },
+    { cause: "no-keyframe", kind: "recording-timed-out",
+      written: [ "warn", FOOTAGE_UNAVAILABLE + "The camera's video could not be decoded before HomeKit stopped waiting." ] },
+    { cause: "no-picture", kind: "recording-timed-out", written: [ "warn", FOOTAGE_UNAVAILABLE + "The camera sent no video before HomeKit stopped waiting." ] },
+    { cause: "no-segment", kind: "recording-timed-out", written: [ "warn", FOOTAGE_UNAVAILABLE + "The footage was not ready before HomeKit stopped waiting." ] },
+    { kind: "recording-timed-out", written: [ "info", "HKSV: event footage ended early. The request timed out." ] },
+    { cause: "invented-cause", kind: "stream-failed", written: null },
+    { cause: "plugin", kind: "stream-failed", written: null },
+    { cause: "refused", kind: "stream-failed", written: [ "warn", STREAM_REFUSED ] },
+    { cause: "silent-gap", kind: "stream-failed", written: null },
+    { cause: "silent-reconnect", kind: "stream-failed", written: null },
+    { cause: "silent-start", kind: "stream-failed", written: null }
+  ];
+
+  // The failures that carry an error, with the sentence each closes on it.
+  const FAILURES: { kind: "library-failure" | "plugin-failure" | "storage-failed"; line: string }[] = [
+
+    { kind: "library-failure", line: TIER_LINES.problemLibraryFailure },
+    { kind: "plugin-failure", line: TIER_LINES.problemPluginFailure },
+    { kind: "storage-failed", line: TIER_LINES.problemStorageFailed }
+  ];
+
+  // Raise one problem on a fresh delegate, of the catalog's default selection unless a row makes its own, and answer every line it wrote, with its level. A row hands
+  // its problem's fields loose, a kind HAP-NodeJS does not name among them, and the accessory is the delegate's own.
+  async function raised(problem: Readonly<Record<string, unknown>>, selection?: TierSelection): Promise<string[][]> {
+
+    const { host, logEntries, tier } = buildDelegate({ selection });
+    const mark = logEntries.length;
+
+    tier.raiseProblem({ ...problem, accessoryUUID: host.accessory.UUID } as unknown as CameraProblem);
+    await settle();
+
+    return problemLines(logEntries.slice(mark));
+  }
+
+  for(const { kind, level, line } of KINDS) {
+
+    test("a " + kind + " problem is written " + ((line === null) ? "at debug alone" : "in HBUP's words at its level"), async () => {
+
+      const sentence = "The invented " + kind + " problem.";
+      const written = await raised({ kind, level, sensorUUID: "sensor", sentence, tierId: 0 });
+
+      assert.deepEqual(written, (line === null) ? [[ "debug", sentence ]] : [ [ (level === "error") ? "error" : "warn", line ], [ "debug", sentence ] ],
+        "the " + kind + " problem is told once, in the form its kind takes");
+    });
+  }
+
+  for(const { cause, kind, written } of CAUSES) {
+
+    test("a " + kind + " problem " + ((cause === undefined) ? "naming no cause" : ("of the cause " + cause)) + " is written " +
+      ((written === null) ? "at debug alone" : ("in HBUP's words at " + written[0])), async () => {
+
+      const sentence = "The invented " + kind + " problem.";
+      const told = await raised({ ...((cause === undefined) ? {} : { cause }), kind, level: "error", sensorUUID: "sensor", sentence, tierId: 0 });
+
+      assert.deepEqual(told, (written === null) ? [[ "debug", sentence ]] : [ [...written], [ "debug", sentence ] ],
+        "the " + kind + " problem is told once, in the form its cause takes");
+    });
+  }
+
+  test("a recording problem of a cause this build does not know is written in HAP-NodeJS's sentence at its level", async () => {
+
+    const [ declined, timedOut ] = await Promise.all([ "recording-declined", "recording-timed-out" ].map(async (kind) => raised({ cause: "invented-cause", kind,
+      level: "error", sensorUUID: "sensor", sentence: "The invented " + kind + " problem.", tierId: 0 })));
+
+    assert.deepEqual(declined, [[ "error", "The invented recording-declined problem." ]], "a declined recording's unknown cause is written once, at error");
+    assert.deepEqual(timedOut, [[ "error", "The invented recording-timed-out problem." ]], "and so is a timed-out recording's");
+  });
+
+  for(const { kind, line } of FAILURES) {
+
+    test("a " + kind + " problem names the error it carries, and closes its sentence where it carries none", async () => {
+
+      const sentence = "The invented " + kind + " problem.";
+      const withError = await raised({ error: new Error("The invented fault."), kind, level: "error", sentence });
+      const without = await raised({ kind, level: "warning", sentence });
+
+      assert.deepEqual(withError, [ [ "error", line + ": The invented fault." ], [ "debug", sentence ] ], "the error closes the sentence after a colon");
+      assert.deepEqual(without, [ [ "warn", line + "." ], [ "debug", sentence ] ], "a problem without its error closes the sentence on a period");
+    });
+  }
+
+  // The problems of a tier's own footage, each naming its tier: its buffer trimmed, a segment past the cap and a fault in its stream.
+  const FOOTAGE = KINDS.filter(({ kind }) => [ "buffer-trimmed", "segment-over-cap", "stream-fault" ].includes(kind));
+
+  /* HAP-NodeJS uploads a recorded tier other than the served one as a video track of each clip after the served tier's, and decides readiness and declines, and
+   * HomeKit plays first, from the served tier. That tier's trimmed buffer or stream fault degrades its own track alone and is written at debug alone, in
+   * HAP-NodeJS's sentence. Its segment past the cap goes up as it stands, and Apple's service refuses it, which ends the whole clip, the served tier's track with
+   * it: that problem is told in HBUP's words at its level, as every footage problem of the served tier is. At the defaults every tier is recorded on demand and High
+   * is served, and with Low alone timeshifted Low is buffered and served, which makes High a recorded tier other than the served one.
+   */
+  for(const { kind, line } of FOOTAGE) {
+
+    const keepsLevel = kind === "segment-over-cap";
+    const lesserForm = keepsLevel ? "in HBUP's words at its level" : "at debug alone";
+
+    test("a " + kind + " problem on a recorded tier other than the served one is written " + lesserForm + ", and on the served tier in HBUP's words", async () => {
+
+      const sentence = "The invented " + kind + " problem.";
+      const lowServed: TierSelection = { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: ["LOW"] };
+      const translated = [ [ "warn", line ], [ "debug", sentence ] ];
+      const onLesser = keepsLevel ? translated : [[ "debug", sentence ]];
+
+      assert.deepEqual(await raised({ kind, level: "warning", sensorUUID: "sensor", sentence, tierId: 1 }), onLesser,
+        "Medium, recorded on demand beside the served High, writes it " + lesserForm);
+      assert.deepEqual(await raised({ kind, level: "warning", sensorUUID: "sensor", sentence, tierId: 0 }), translated, "the served High writes it at its level");
+      assert.deepEqual(await raised({ kind, level: "warning", sensorUUID: "sensor", sentence, tierId: 0 }, lowServed), onLesser,
+        "with Low served, High writes it " + lesserForm);
+      assert.deepEqual(await raised({ kind, level: "warning", sensorUUID: "sensor", sentence, tierId: 2 }, lowServed), translated,
+        "and the served Low writes it at its level");
+    });
+  }
+
+  /* A tier kept running but not recorded is no track of any clip, and each footage problem it raises is told in HBUP's words at its level, as on the served tier.
+   * An unnamed top channel and High are each told high, and with High timeshifted the top channel is recorded, buffered and served for the high tier, High is kept
+   * running and not recorded, and Low is recorded on demand.
+   */
+  test("a footage problem on a tier kept running but not recorded is written in HBUP's words at its level", async () => {
+
+    const main = { ...makeChannel({ fps: 30, height: 2160, id: 7, name: "Main", width: 3840 }), bitrate: 8000000 };
+    const { control, host, logEntries, tier } = buildDelegate({ channels: [ ...CHANNELS.filter(({ name }) => name !== "Medium"), main ], selection: TIMESHIFTED });
+    const capabilities = control.options?.cameraCapabilities;
+    const recording = capabilities?.recording;
+
+    assert.ok(capabilities && (recording !== undefined) && (recording !== false), "the vacuity guard: the controller was built for the stack, with recording options");
+    assert.deepEqual([ capabilities.videoSensors[0]?.tiers.find(({ id }) => id === 0)?.keepRunning, recording.tiers ], [ true, [ { id: 7 }, { id: 2, onDemand: true } ] ],
+      "the vacuity guard: High is kept running, and the camera records the top channel, buffered, and Low on demand, and not High");
+
+    const mark = logEntries.length;
+
+    for(const { kind } of FOOTAGE) {
+
+      tier.raiseProblem({ accessoryUUID: host.accessory.UUID, kind, level: "warning", sensorUUID: "sensor", sentence: "The invented " + kind + " problem.",
+        tierId: 0 } as CameraProblem);
+    }
+
+    await settle();
+
+    assert.deepEqual(problemLines(logEntries.slice(mark)), FOOTAGE.flatMap(({ kind, line }) => [ [ "warn", line ], [ "debug", "The invented " + kind + " problem." ] ]),
+      "High, kept running and not recorded, writes each footage problem at its level");
+  });
+
+  /* A refused stream, a failure of the plugin's code or HAP-NodeJS's, and a failed view are told at their own level on every tier, a recorded tier other than the
+   * served one among them: a refusal ends a view whose stopped line cannot tell its cause, a code fault would leave the tier silently unrecorded, and a failed
+   * view's stopped line cannot tell it failed, while a view from away that never started writes no line at all.
+   */
+  test("a refused stream, a failure and a failed view naming a recorded tier other than the served one keep their level", async () => {
+
+    const fields = { level: "error", sensorUUID: "sensor", tierId: 1 } as const;
+
+    assert.deepEqual(await raised({ ...fields, cause: "refused", kind: "stream-failed", sentence: "The invented refusal." }),
+      [ [ "warn", STREAM_REFUSED ], [ "debug", "The invented refusal." ] ], "a refused stream warns");
+    assert.deepEqual(await raised({ ...fields, error: new Error("The invented fault."), kind: "plugin-failure", sentence: "The invented plugin failure." }),
+      [ [ "error", TIER_LINES.problemPluginFailure + ": The invented fault." ], [ "debug", "The invented plugin failure." ] ], "a plugin failure is an error");
+    assert.deepEqual(await raised({ ...fields, error: new Error("The invented fault."), kind: "library-failure", sentence: "The invented library failure." }),
+      [ [ "error", TIER_LINES.problemLibraryFailure + ": The invented fault." ], [ "debug", "The invented library failure." ] ], "and so is a library failure");
+    assert.deepEqual(await raised({ ...fields, kind: "view-failed", level: "warning", sentence: "The invented failed view.", sessionIdentifier: "away-view" }),
+      [ [ "warn", TIER_LINES.problemViewFailed ], [ "debug", "The invented failed view." ] ], "and a failed view warns");
+  });
+
+  test("a kind this build does not know is written in HAP-NodeJS's sentence at its level", async () => {
+
+    const written = await raised({ kind: "invented-kind", level: "error", sentence: "The invented unknown problem." });
+
+    assert.deepEqual(written, [[ "error", "The invented unknown problem." ]], "the sentence is written once, at error");
   });
 });
 
@@ -382,42 +674,198 @@ describe("the tier delegate's demands", () => {
     assert.equal(feed.disposed, true, "which disposes the livestream");
   });
 
-  test("the stack's warning of a stream the delegate failed itself is written at debug, and a later one for the tier at its level", async () => {
+  /* A failed stream is told by the delegate where it failed the stream itself, and by HBUP's livestream and HKSV lines otherwise, which leaves the stack's own
+   * telling of the delegate's own failure, and of a later one for the tier, at debug. A stream the stack refused after a new demand for the tier is the one failure
+   * none of those lines can see, which warns in HBUP's words with the stack's sentence after it at debug.
+   */
+  test("a failed stream the delegate caused is written at debug, and a stream the stack refused warns in HBUP's words", async () => {
 
     const target = buildDelegate();
     const { feed } = demandWithFeed(target, 0);
-    const warning = { accessoryUUID: target.host.accessory.UUID, kind: "stream-failed", level: "warning", sensorUUID: "sensor",
+    const failed = { accessoryUUID: target.host.accessory.UUID, cause: "plugin", kind: "stream-failed", level: "warning", sensorUUID: "sensor",
       sentence: "The plugin failed the invented stream.", tierId: 0 } as const;
 
     feed.throwError(new Error("The invented livestream broke."));
     await settle();
-    target.tier.raiseProblem(warning);
+    target.tier.raiseProblem(failed);
     await settle();
 
-    assert.equal(logCount(target.logEntries, "error", "Camera livestream iteration terminated unexpectedly: The invented livestream broke."), 1,
+    assert.equal(logCount(target.logEntries, "error", "The livestream stopped unexpectedly: The invented livestream broke."), 1,
       "the delegate tells the failure itself, above debug");
-    assert.equal(logCount(target.logEntries, "warn", warning.sentence), 0, "the warning of the delegate's own failure is not written at warn");
-    assert.equal(logCount(target.logEntries, "debug", warning.sentence), 1, "it is written at debug");
 
-    target.tier.raiseProblem(warning);
+    target.tier.raiseProblem(failed);
+    demandWithFeed(target, 0);
     await settle();
 
-    assert.equal(logCount(target.logEntries, "warn", warning.sentence), 1, "a later warning for the tier, which the delegate did not cause, is written at warn");
+    const mark = target.logEntries.length;
+
+    target.tier.raiseProblem({ ...failed, cause: "refused", level: "error", sentence: "The library refused the invented stream." });
+    await settle();
+
+    assert.equal(logCount(target.logEntries, "debug", failed.sentence), 2, "the stack's telling of the delegate's failure and a later one are written at debug");
+    assert.equal(lines(target.logEntries, "warn", "invented stream").length + lines(target.logEntries, "error", "invented stream").length, 0,
+      "and neither, nor the refusal's own sentence, is written above debug");
+    assert.deepEqual(problemLines(target.logEntries.slice(mark)), [ [ "warn", STREAM_REFUSED ], [ "debug", "The library refused the invented stream." ] ],
+      "the stream the stack refused warns once in HBUP's words, with the stack's sentence after it at debug");
   });
 
-  test("a warning that never came for a failed stream is owed no longer once the tier is asked for again", async () => {
+  /* The stack refuses a stream inside the write of what it cannot read and tells of it on a later microtask, after the feed's check of that write, and it asks for
+   * a tier it holds again after each failure. Each ask here writes its first segment before the refusal is told, as a stream refused at its first fragment does,
+   * and a segment written after the refusal proves nothing. A demand that runs for the reset time from its first write with no refusal told proves the stack takes
+   * the tier's stream, and the tier's next refusal warns again. Another tier's refusal is its own.
+   */
+  test("a stream the stack refuses warns once for its tier however often the tier is asked for again, until a demand of the tier runs the reset time", async () => {
 
     const target = buildDelegate();
-    const { feed } = demandWithFeed(target, 0);
+    const refuse = async (tierId: number): Promise<void> => {
 
-    feed.throwError(new Error("The invented livestream broke."));
-    await settle();
-    demandWithFeed(target, 0);
-    target.tier.raiseProblem({ accessoryUUID: target.host.accessory.UUID, kind: "stream-failed", level: "warning", sensorUUID: "sensor",
-      sentence: "The library refused the invented stream.", tierId: 0 });
-    await settle();
+      target.tier.raiseProblem({ accessoryUUID: target.host.accessory.UUID, cause: "refused", kind: "stream-failed", level: "warning", sensorUUID: "sensor",
+        sentence: "The library refused the invented stream of tier " + tierId.toString() + ".", tierId });
+      await settle();
+    };
+    const askRefused = async (): Promise<void> => {
 
-    assert.equal(logCount(target.logEntries, "warn", "The library refused the invented stream."), 1, "the stack's own warning for the new stream is written at warn");
+      const { feed, stream } = demandWithFeed(target, 0);
+
+      feed.push(segment());
+      await settle();
+      await refuse(0);
+      feed.push(segment());
+      await settle();
+      stream.release();
+    };
+    const warned = (): number => logCount(target.logEntries, "warn", STREAM_REFUSED);
+
+    await askRefused();
+
+    assert.equal(warned(), 1, "the first refusal warns");
+
+    await askRefused();
+    await askRefused();
+    await askRefused();
+
+    assert.equal(warned(), 1, "and every ask the stack refuses again is written at debug");
+    assert.equal(logCount(target.logEntries, "debug", "The library refused the invented stream of tier 0."), 4, "each refusal's sentence at debug, once");
+
+    demandWithFeed(target, 1).feed.push(segment());
+    await settle();
+    await refuse(1);
+
+    assert.equal(warned(), 2, "another tier's refusal warns for that tier");
+
+    const delivering = demandWithFeed(target, 0);
+
+    delivering.feed.push(segment());
+    await settle();
+    target.clock.advance(PROTECT_TIER_REFUSAL_RESET_MS);
+    delivering.feed.push(segment());
+    await settle();
+    await refuse(0);
+
+    assert.equal(warned(), 3, "a demand of the tier that ran the reset time unrefused ends the refusal told for it, and the tier's next refusal warns");
+    assert.equal(PROTECT_TIER_REFUSAL_RESET_MS, 30000, "which is HAP-NodeJS's longest wait between asks of a tier it holds");
+  });
+
+  /* A stream the stack refuses at a later fragment of every ask, its second here, has a fragment taken before the refusal, which the stack tells of after the feed's
+   * check of the refused write. The stack asks again a second after each failure, its wait starting over at each keyframe it takes, and no ask runs for the reset
+   * time however long the asks go on.
+   */
+  test("a stream the stack refuses at its second fragment on every ask warns once over every ask, however long the asks go on", async () => {
+
+    const target = buildDelegate();
+    const sentence = "The library refused the invented stream at its second fragment.";
+    const asks = 12;
+    const started = target.clock.monotonic();
+    const askRefused = async (): Promise<void> => {
+
+      const { feed, stream } = demandWithFeed(target, 0);
+
+      feed.push(segment());
+      await settle();
+      target.clock.advance(2000);
+      feed.push(segment());
+      await settle();
+      target.tier.raiseProblem({ accessoryUUID: target.host.accessory.UUID, cause: "refused", kind: "stream-failed", level: "warning", sensorUUID: "sensor",
+        sentence, tierId: 0 });
+      await settle();
+      stream.release();
+      target.clock.advance(1000);
+    };
+
+    for(let ask = 0; ask < asks; ask++) {
+
+      // eslint-disable-next-line no-await-in-loop -- Each ask follows the one before it, as the stack's asks do.
+      await askRefused();
+    }
+
+    assert.ok((target.clock.monotonic() - started) > PROTECT_TIER_REFUSAL_RESET_MS, "the asks together ran past the reset time");
+    assert.equal(logCount(target.logEntries, "warn", STREAM_REFUSED), 1, "the first ask's refusal warns, and no later one does");
+    assert.equal(logCount(target.logEntries, "debug", sentence), asks, "each refusal's sentence at debug, once");
+  });
+
+  /* A refused tier's demand proves the stack takes its stream only by running for the reset time from its first write with no refusal told. The refused demand
+   * proves nothing however long it goes on writing, nor does a demand that waited on its first segment and then ran short of the time, and a demand that ran the
+   * full time, its initialization segment its first write, ends the refusal told for the tier, and the tier's next refusal warns again.
+   */
+  test("a refusal after a demand that ran short of the reset time is written at debug, and one after a demand that ran the full time warns again", async () => {
+
+    const target = buildDelegate();
+    const sentence = "The library refused the invented stream.";
+    const refuse = async (): Promise<void> => {
+
+      target.tier.raiseProblem({ accessoryUUID: target.host.accessory.UUID, cause: "refused", kind: "stream-failed", level: "warning", sensorUUID: "sensor",
+        sentence, tierId: 0 });
+      await settle();
+    };
+    const warned = (): number => logCount(target.logEntries, "warn", STREAM_REFUSED);
+    const refused = demandWithFeed(target, 0);
+
+    refused.feed.push(segment());
+    await settle();
+    await refuse();
+
+    assert.equal(warned(), 1, "the first refusal warns");
+
+    target.clock.advance(PROTECT_TIER_REFUSAL_RESET_MS);
+    refused.feed.push(segment());
+    await settle();
+    refused.stream.release();
+
+    const short = demandWithFeed(target, 0);
+
+    target.clock.advance(PROTECT_TIER_REFUSAL_RESET_MS / 2);
+    short.feed.push(segment());
+    await settle();
+    target.clock.advance(PROTECT_TIER_REFUSAL_RESET_MS - 1);
+    short.feed.push(segment());
+    await settle();
+    await refuse();
+    short.stream.release();
+
+    assert.equal(warned(), 1, "a refusal after a demand that ran short of the reset time is written at debug, the refused demand's own run proving nothing");
+    assert.equal(logCount(target.logEntries, "debug", sentence), 2, "the stack's sentence at debug after each refusal");
+
+    const full = demandWithFeed(target, 0);
+
+    full.feed.push({ codec: "h265", data: Buffer.from("invented-init"), description: { tracks: [] }, type: "init" });
+    await settle();
+    target.clock.advance(PROTECT_TIER_REFUSAL_RESET_MS);
+    full.feed.push(segment());
+    await settle();
+    await refuse();
+
+    assert.equal(warned(), 2, "a refusal after a demand that ran the full reset time from its first write warns again");
+  });
+
+  test("a tier with no channel behind it is said at error as the delegate fails it", () => {
+
+    const target = buildDelegate();
+    const orphan = new TestTierStream({ ...target.control.demand(0).tier, id: 9 });
+
+    target.delegate.tierDemandStarted(orphan);
+
+    assert.deepEqual(orphan.failures, [TIER_LINES.noChannel], "the delegate fails the tier with the sentence it says");
+    assert.equal(logCount(target.logEntries, "error", TIER_LINES.noChannel), 1, "and says it at error");
   });
 
   test("a livestream whose recovery gives up says so, and reboots a reachable camera under Device.SelfHealing alone", async () => {
@@ -428,7 +876,7 @@ describe("the tier delegate's demands", () => {
     healed.feed.throwError(new ProtectLivestreamUnavailableError("The invented livestream gave up.", { attempts: 10, phase: "recovering" }));
     await settle();
 
-    assert.equal(logCount(healing.logEntries, "warn", "Camera livestream could not be recovered after repeated attempts."), 1, "the give-up is told at warn");
+    assert.equal(logCount(healing.logEntries, "warn", "The livestream could not be recovered after repeated attempts."), 1, "the give-up is told at warn");
     assert.equal(logCount(healing.logEntries, "warn", "Rebooting the camera to recover its livestream"), 1, "and the reboot with it");
     assert.equal(healing.host.rebootCalls.length, 1, "the camera is rebooted once");
     assert.equal(healed.stream.failures.length, 1, "and the tier is failed");
@@ -438,7 +886,7 @@ describe("the tier delegate's demands", () => {
     demandWithFeed(plain, 0).feed.throwError(new ProtectLivestreamUnavailableError("The invented livestream gave up.", { attempts: 10, phase: "recovering" }));
     await settle();
 
-    assert.equal(logCount(plain.logEntries, "warn", "Camera livestream could not be recovered after repeated attempts."), 1, "without the option the give-up is told");
+    assert.equal(logCount(plain.logEntries, "warn", "The livestream could not be recovered after repeated attempts."), 1, "without the option the give-up is told");
     assert.equal(plain.host.rebootCalls.length, 0, "and the camera is not rebooted");
   });
 
@@ -558,31 +1006,43 @@ describe("the tier delegate's demands", () => {
     assert.equal(ended.events.length + ended.writesAfterRelease, 0, "and the feed writes nothing to the ended stream");
   });
 
-  test("a tier's livestream is urgent while a view or a recording uses it, a view from away using every tier, and idle otherwise", () => {
+  test("a tier's livestream is urgent while a view or a recording uses it, a view from away using every tier and a recording the served tier, and idle otherwise",
+    () => {
 
-    const target = buildDelegate();
+      const target = buildDelegate();
 
-    demandWithFeed(target, 0);
-    demandWithFeed(target, 1);
+      demandWithFeed(target, 0);
+      demandWithFeed(target, 1);
 
-    const urgency = (index: number): number | undefined => expectAt(target.host.livestreamCalls, index).opts?.urgency?.();
+      const urgency = (index: number): number | undefined => expectAt(target.host.livestreamCalls, index).opts?.urgency?.();
 
-    assert.deepEqual([ urgency(0), urgency(1) ], [ PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS, PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS ], "no consumer, both idle");
+      assert.deepEqual([ urgency(0), urgency(1) ], [ PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS, PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS ], "no consumer, both idle");
 
-    target.control.startLiveView({ sessionIdentifier: "home-view", tierId: 1, where: "home" });
+      target.control.startLiveView({ sessionIdentifier: "home-view", tierId: 1, where: "home" });
 
-    assert.deepEqual([ urgency(0), urgency(1) ], [ PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS ], "a view at home uses its tier");
+      assert.deepEqual([ urgency(0), urgency(1) ], [ PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS ], "a view at home uses its tier");
 
-    target.control.endLiveView({ sessionIdentifier: "home-view", tierId: 1, where: "home" });
-    target.control.startRecording({ streamId: 7, tierId: 0 });
+      target.control.endLiveView({ sessionIdentifier: "home-view", tierId: 1, where: "home" });
+      target.control.startRecording({ streamId: 7 });
 
-    assert.deepEqual([ urgency(0), urgency(1) ], [ PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS ], "a recording uses its tier");
+      assert.deepEqual([ urgency(0), urgency(1) ], [ PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS ],
+        "a recording uses the served High alone, Medium recorded beside it staying idle");
 
-    target.control.endRecording({ outcome: "ended", segments: 0, streamId: 7, tierId: 0 });
-    target.control.startLiveView({ sessionIdentifier: "away-view", where: "away" });
+      target.control.endRecording({ outcome: "ended", segments: 0, streamId: 7 });
+      target.control.startLiveView({ sessionIdentifier: "away-view", where: "away" });
 
-    assert.deepEqual([ urgency(0), urgency(1) ], [ PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS ], "a view from away uses both");
-  });
+      assert.deepEqual([ urgency(0), urgency(1) ], [ PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS ], "a view from away uses both");
+
+      // With Low alone timeshifted, Low is buffered and served, and a recording uses it rather than High.
+      const lowServed = buildDelegate({ selection: { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: ["LOW"] } });
+
+      demandWithFeed(lowServed, 0);
+      demandWithFeed(lowServed, 2);
+      lowServed.control.startRecording({ streamId: 8 });
+
+      assert.deepEqual([ 0, 1 ].map((index) => expectAt(lowServed.host.livestreamCalls, index).opts?.urgency?.()), [ PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS,
+        PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS ], "a recording uses the served Low, High recorded beside it staying idle");
+    });
 });
 
 describe("the tier delegate's snapshots and keyframes", () => {
@@ -602,6 +1062,27 @@ describe("the tier delegate's snapshots and keyframes", () => {
     await assert.rejects(target.control.snapshot({ height: 360, width: 640 }), TierSnapshotUnavailableError, "and the snapshot answers nothing");
   });
 
+  // A snapshot's livestream on the stack is the best tier the camera offers, asked as that tier's stream asks for it and with no urgency, so the snapshot shares the
+  // session of the tier while it runs. The best tier offered is the camera's top channel only where its options make that channel available.
+  test("a snapshot's livestream is the best offered tier, asked as that tier's stream asks for it with no urgency, Medium where High is not available", () => {
+
+    const target = buildDelegate({ selection: { available: [ "MEDIUM", "LOW" ], timeshift: null } });
+    const answer = target.delegate.snapshotLivestream();
+
+    demandWithFeed(target, 1);
+
+    const { urgency, ...tierAsks } = expectAt(target.host.livestreamCalls, 0, "the best tier's stream").opts ?? {};
+
+    assert.equal(answer?.channelProfile.channel.id, CHANNELS[1]?.id, "the best tier offered, Medium, though the camera's top channel is High");
+    assert.equal(typeof urgency, "function", "the vacuity guard: the tier's stream declares an urgency");
+    assert.deepEqual(answer?.options, tierAsks, "asked as the tier's stream asks, without its urgency");
+    assert.equal(answer.options.audio, "opus", "the sound the tier's stream asks for, Opus where the camera has a microphone and audio is on");
+
+    const muted = buildDelegate({ features: [] });
+
+    assert.deepEqual(muted.delegate.snapshotLivestream()?.options, { audio: undefined, discardOnDispose: true }, "a camera with audio off asks for no audio");
+  });
+
   test("the newest keyframe is fresh at its channel's frame rate, stale past the buffer's stale age, and empty where the stack holds none", () => {
 
     const { control, delegate } = buildDelegate();
@@ -617,6 +1098,73 @@ describe("the tier delegate's snapshots and keyframes", () => {
     assert.deepEqual(delegate.latestKeyframe(), { kind: "stale" }, "past the stale age");
     assert.equal(delegate.keyframeSource, "newest keyframe", "and its label names the keyframe");
   });
+
+  test("a refused snapshot is told once for its reason, at its cause's level, and again only as its cause changes", () => {
+
+    const { control, logEntries } = buildDelegate();
+    const { PERIODIC } = hap.ResourceRequestReason;
+    const mark = logEntries.length;
+
+    for(const cause of [ "not-allowed", "not-allowed", "switched-off", "switched-off", "size-refused", "size-refused", "out-of-service", "out-of-service" ] as const) {
+
+      control.refuseSnapshot({ cause, reason: PERIODIC });
+    }
+
+    assert.deepEqual(problemLines(logEntries.slice(mark)), [
+
+      [ "info", SNAPSHOTS_REFUSED + "streaming is not allowed for this camera right now." ],
+      [ "info", SNAPSHOTS_REFUSED + "this kind of snapshot is turned off for this camera in the Home app." ],
+      [ "warn", SNAPSHOTS_REFUSED + "HomeKit asked for an invalid snapshot size." ],
+      [ "info", SNAPSHOTS_REFUSED + "the camera is unavailable." ]
+    ], "each cause is told once as it begins, an invalid size at warn and every other cause at info");
+  });
+
+  // HomeKit refuses one kind of snapshot while the other passes where the Home app turns one kind off, and a pass of one kind leaves the other's refusal told.
+  test("each reason a request gives keeps its own refusal, and a snapshot of a reason reaching the snapshot function tells that reason's next refusal", async () => {
+
+    const { control, logEntries } = buildDelegate();
+    const { EVENT, PERIODIC } = hap.ResourceRequestReason;
+    const switchedOff = (): number => logCount(logEntries, "info", SNAPSHOTS_REFUSED + "this kind of snapshot is turned off");
+
+    control.refuseSnapshot({ cause: "switched-off", reason: PERIODIC });
+    control.refuseSnapshot({ cause: "switched-off", reason: EVENT });
+    control.refuseSnapshot({ cause: "switched-off" });
+
+    assert.equal(switchedOff(), 3, "a periodic, an event and a reasonless request's refusal are each told");
+
+    await control.snapshot({ height: 360, reason: EVENT, width: 640 });
+    control.refuseSnapshot({ cause: "switched-off", reason: PERIODIC });
+    control.refuseSnapshot({ cause: "switched-off" });
+
+    assert.equal(switchedOff(), 3, "an event snapshot that passes leaves the periodic and the reasonless refusals told");
+
+    control.refuseSnapshot({ cause: "switched-off", reason: EVENT });
+
+    assert.equal(switchedOff(), 4, "and the next event refusal is told again");
+  });
+
+  test("the camera's unavailability is told at debug while the controller is out of reach or expects a disruption, and that telling holds its reason's refusal",
+    () => {
+
+      const target = buildDelegate();
+      const { EVENT, PERIODIC } = hap.ResourceRequestReason;
+      const unavailable = SNAPSHOTS_REFUSED + "the camera is unavailable.";
+
+      target.nvr.client.connection.isLost = true;
+      target.control.refuseSnapshot({ cause: "out-of-service", reason: PERIODIC });
+      target.nvr.client.connection.isLost = false;
+      target.control.refuseSnapshot({ cause: "out-of-service", reason: PERIODIC });
+      target.nvr.phase = "rebooting";
+      target.control.refuseSnapshot({ cause: "out-of-service", reason: EVENT });
+
+      assert.deepEqual([ logCount(target.logEntries, "debug", unavailable), logCount(target.logEntries, "info", unavailable) ], [ 2, 0 ],
+        "a lost controller and a reboot each write it at debug, and a refusal after the controller returns is the one already told");
+
+      target.nvr.phase = "running";
+      target.control.refuseSnapshot({ cause: "out-of-service" });
+
+      assert.equal(logCount(target.logEntries, "info", unavailable), 1, "a running controller that can be reached writes it at info");
+    });
 });
 
 describe("the tier delegate's recordings", () => {
@@ -634,18 +1182,18 @@ describe("the tier delegate's recordings", () => {
       return true;
     };
 
-    control.startRecording({ streamId: 1, tierId: 0 });
-    control.startRecording({ streamId: 2, tierId: 0 });
+    control.startRecording({ streamId: 1 });
+    control.startRecording({ streamId: 2 });
 
     assert.deepEqual(host.setStatusLedCalls, [true], "the first recording lights the light, the second leaves it");
     assert.equal(delegate.isRecordingTransmitting, true, "a recording is in flight");
 
-    control.endRecording({ outcome: "ended", segments: 2, streamId: 1, tierId: 0 });
+    control.endRecording({ outcome: "ended", segments: 2, streamId: 1 });
 
     assert.deepEqual(host.setStatusLedCalls, [true], "the light stays while a recording is in flight");
     assert.equal(delegate.isRecordingTransmitting, true, "one still is");
 
-    control.endRecording({ outcome: "ended", segments: 2, streamId: 2, tierId: 0 });
+    control.endRecording({ outcome: "ended", segments: 2, streamId: 2 });
 
     assert.deepEqual(host.setStatusLedCalls, [ true, false ], "the last recording's end darkens it");
     assert.equal(delegate.isRecordingTransmitting, false, "and none is in flight");
@@ -656,13 +1204,13 @@ describe("the tier delegate's recordings", () => {
     const { control, delegate, host, logEntries } = buildDelegate();
 
     host.hints.hksvRecordingIndicator = true;
-    control.startRecording({ streamId: 3, tierId: 0 });
+    control.startRecording({ streamId: 3 });
     host.statusLed = true;
     delegate.shutdown();
 
     assert.deepEqual(host.setStatusLedCalls, [ true, false ], "the status light follows the recording through the shutdown");
     assert.equal(delegate.isRecordingTransmitting, false, "the count returns to zero");
-    assert.equal(logCount(logEntries, "error", "ended early"), 0, "a recording a shutdown ended is not told as ending early");
+    assert.equal(endedEarlyLines(logEntries).length, 0, "a recording a shutdown ended is not told as ending early");
   });
 
   test("a recording HomeKit finished with is told under the HKSV log option, its length the one HAP-NodeJS's recorder states", () => {
@@ -670,10 +1218,10 @@ describe("the tier delegate's recordings", () => {
     const target = buildDelegate();
 
     target.host.hints.logHksv = true;
-    target.control.startRecording({ streamId: 4, tierId: 0 });
+    target.control.startRecording({ streamId: 4 });
     target.clock.advance(12000);
     publishRecordingEnded(target, { seconds: 83.6, streamId: 4 });
-    target.control.endRecording({ outcome: "ended", segments: 3, streamId: 4, tierId: 0 });
+    target.control.endRecording({ outcome: "ended", segments: 3, streamId: 4 });
 
     const { time, unit } = recordingLength(83.6);
 
@@ -762,14 +1310,19 @@ describe("the tier delegate's recordings", () => {
     assert.equal(diagnosticsChannel.hasSubscribers(TIER_RECORDER_CHANNEL), false, "and the channel holds no subscriber");
   });
 
-  test("a recording that ended early is told at error with its outcome's reason, and its telemetry suffix under the telemetry option", () => {
+  test("a recording that ended early is told at its outcome's level in the footage's words, and its telemetry suffix under the telemetry option", () => {
 
     const plain = buildDelegate();
-    const expected = { cancelled: DELEGATE_LINES.recordingNotAllowed, failed: TIER_LINES.endedFailed, gap: TIER_LINES.endedGap } as const;
+    const expected = {
 
-    for(const [ outcome, reason ] of Object.entries(expected) as [keyof typeof expected, string][]) {
+      cancelled: [ "info", "HKSV: stopped sending event footage. HomeKit no longer allows this camera to record." ],
+      failed: [ "error", "HKSV: unable to finish sending event footage." ],
+      gap: [ "warn", "HKSV: event footage ended early. The camera stopped sending video." ]
+    } as const;
 
-      plain.control.startRecording({ streamId: 6, tierId: 0 });
+    for(const [ outcome, line ] of Object.entries(expected) as [keyof typeof expected, readonly [ "error" | "info" | "warn", string ]][]) {
+
+      plain.control.startRecording({ streamId: 6 });
 
       // HomeKit's recording switch reads off as the stack cancels a recording the Home app stopped.
       if(outcome === "cancelled") {
@@ -777,21 +1330,32 @@ describe("the tier delegate's recordings", () => {
         switchRecording(plain.control, false);
       }
 
-      plain.control.endRecording({ outcome, segments: 1, streamId: 6, tierId: 0 });
+      const mark = plain.logEntries.length;
 
-      assert.equal(logCount(plain.logEntries, "error", "HKSV recording event ended early: " + reason), 1, outcome + " names its reason");
+      plain.control.endRecording({ outcome, segments: 1, streamId: 6 });
+
+      assert.deepEqual(endedEarlyLines(plain.logEntries.slice(mark)), [[...line]], outcome + " is told once, at its level, with no telemetry suffix without the option");
     }
-
-    assert.equal(logCount(plain.logEntries, "error", "(stream:"), 0, "no telemetry suffix without the option");
 
     const telemetry = buildDelegate({ features: [ "Audio", "Debug.Video.HKSV.Telemetry" ] });
 
-    telemetry.control.startRecording({ streamId: 9, tierId: 0 });
+    telemetry.control.startRecording({ streamId: 9 });
     telemetry.clock.advance(1500);
-    telemetry.control.endRecording({ outcome: "gap", segments: 4, streamId: 9, tierId: 0 });
+    telemetry.control.endRecording({ outcome: "gap", segments: 4, streamId: 9 });
 
-    assert.equal(logCount(telemetry.logEntries, "error", "HKSV recording event ended early: " + TIER_LINES.endedGap + " (stream: 9, duration: 1.500s, segments: 4)"),
+    assert.equal(logCount(telemetry.logEntries, "warn", "HKSV: event footage ended early. " + TIER_LINES.endedGap + " (stream: 9, duration: 1.500s, segments: 4)"),
       1, "the suffix carries the stream, the duration and the segment count");
+  });
+
+  test("an outcome the stack adds later is told at error, with the reason given for an end that is not recognized", () => {
+
+    const target = buildDelegate();
+
+    target.control.startRecording({ streamId: 7 });
+    target.control.endRecording({ outcome: "unforeseen" as CameraRecordingEnd["outcome"], segments: 1, streamId: 7 });
+
+    assert.deepEqual(endedEarlyLines(target.logEntries), [[ "error", "HKSV: event footage ended early. " + DELEGATE_LINES.recordingEndedUnrecognized ]],
+      "the unknown outcome is told once, at error");
   });
 
   test("a recording the stack cancels while HomeKit still allows the camera to record is silent, as at a Homebridge shutdown", () => {
@@ -799,10 +1363,10 @@ describe("the tier delegate's recordings", () => {
     const target = buildDelegate();
 
     switchRecording(target.control, true);
-    target.control.startRecording({ streamId: 12, tierId: 0 });
-    target.control.endRecording({ outcome: "cancelled", segments: 2, streamId: 12, tierId: 0 });
+    target.control.startRecording({ streamId: 12 });
+    target.control.endRecording({ outcome: "cancelled", segments: 2, streamId: 12 });
 
-    assert.equal(logCount(target.logEntries, "error", "ended early"), 0, "a cancelled recording is not the Home app's while recording is still allowed");
+    assert.equal(endedEarlyLines(target.logEntries).length, 0, "a cancelled recording is not the Home app's while recording is still allowed");
   });
 
   test("a recording that ended early is silent while the source is away or the controller is not running", () => {
@@ -811,30 +1375,237 @@ describe("the tier delegate's recordings", () => {
 
     target.host.isOnline = false;
     target.delegate.noteSourceChanged();
-    target.control.startRecording({ streamId: 10, tierId: 0 });
-    target.control.endRecording({ outcome: "gap", segments: 1, streamId: 10, tierId: 0 });
+    target.control.startRecording({ streamId: 10 });
+    target.control.endRecording({ outcome: "gap", segments: 1, streamId: 10 });
 
-    assert.equal(logCount(target.logEntries, "error", "ended early"), 0, "an away source ends a recording in silence");
+    assert.equal(endedEarlyLines(target.logEntries).length, 0, "an away source ends a recording in silence");
 
     target.host.isOnline = true;
     target.delegate.noteSourceChanged();
     target.nvr.phase = "rebooting";
-    target.control.startRecording({ streamId: 11, tierId: 0 });
-    target.control.endRecording({ outcome: "failed", segments: 1, streamId: 11, tierId: 0 });
+    target.control.startRecording({ streamId: 11 });
+    target.control.endRecording({ outcome: "failed", segments: 1, streamId: 11 });
 
-    assert.equal(logCount(target.logEntries, "error", "ended early"), 0, "and so does a controller that is not running");
+    assert.equal(endedEarlyLines(target.logEntries).length, 0, "and so does a controller that is not running");
   });
 
-  test("the acknowledgment is written once each time recording turns on, as the recorded stream delivers after it turns on or as it turns on while delivering",
+  /* A hub that stops waiting closes the recording with the reason TIMEOUT, and the stack ends it as failed and raises a timed-out problem beside the end, which
+   * reaches the delegate on a later microtask. The end writes nothing and the problem tells the close once, whatever the outcome's own line would have said, while
+   * the end still releases the recording and darkens the status light. With the telemetry option off, no line closes on telemetry.
+   */
+  test("a hub's TIMEOUT close is told once, by its timed-out problem, and its end still releases the recording and darkens the status light", async () => {
+
+    const { control, delegate, host, logEntries, tier } = buildDelegate();
+    const timedOut = { accessoryUUID: host.accessory.UUID, kind: "recording-timed-out", level: "warning", sensorUUID: "sensor",
+      sentence: "The hub closed the invented recording with the reason TIMEOUT.", tierId: 0 } as const;
+
+    host.hints.hksvRecordingIndicator = true;
+    host.setStatusLed = async (value: boolean): Promise<boolean> => {
+
+      host.setStatusLedCalls.push(value);
+      host.statusLed = value;
+
+      return true;
+    };
+
+    control.startRecording({ streamId: 13 });
+
+    const mark = logEntries.length;
+
+    control.endRecording({ outcome: "failed", reason: HDSProtocolSpecificErrorReason.TIMEOUT, segments: 0, streamId: 13 });
+    tier.raiseProblem({ ...timedOut, cause: "no-segment" });
+
+    assert.equal(delegate.isRecordingTransmitting, false, "the end releases the recording");
+    assert.deepEqual(host.setStatusLedCalls, [ true, false ], "and darkens the status light");
+
+    await settle();
+
+    assert.deepEqual(problemLines(logEntries.slice(mark)), [ [ "warn", FOOTAGE_UNAVAILABLE + "The footage was not ready before HomeKit stopped waiting." ],
+      [ "debug", timedOut.sentence ] ], "the timed-out problem alone tells the close, with no line of the end's own");
+
+    control.startRecording({ streamId: 14 });
+
+    const sent = logEntries.length;
+
+    control.endRecording({ outcome: "failed", reason: HDSProtocolSpecificErrorReason.TIMEOUT, segments: 3, streamId: 14 });
+    tier.raiseProblem(timedOut);
+    await settle();
+
+    assert.deepEqual(problemLines(logEntries.slice(sent)), [ [ "info", "HKSV: event footage ended early. The request timed out." ], [ "debug", timedOut.sentence ] ],
+      "a close after a media segment had left is told once, in the single-tier camera stack's words");
+
+    control.startRecording({ streamId: 15 });
+    control.endRecording({ outcome: "failed", reason: HDSProtocolSpecificErrorReason.CANCELLED, segments: 1, streamId: 15 });
+
+    assert.equal(logCount(logEntries, "error", "HKSV: unable to finish sending event footage."), 1, "and a failed end of any other reason still writes its own line");
+  });
+
+  /* Under the telemetry option, a hub's TIMEOUT close keeps the telemetry its end's own line would have carried, from the recording's start to its end, and the
+   * timed-out problem raised beside it, which names the served tier, closes its line on it: a cause's line, the line naming no cause and a cause this build does not
+   * know alike, at debug as at the cause's level. The problem takes the telemetry kept, which leaves none for a later problem, a later TIMEOUT close keeps its own
+   * telemetry in place of an earlier one no problem took, and the next recording drops telemetry no problem took. A problem with no end before it closes on nothing.
+   */
+  test("under the telemetry option a timed-out line closes on its TIMEOUT end's telemetry, which the problem takes and the next recording drops", async () => {
+
+    const { clock, control, delegate, host, logEntries, tier } = buildDelegate({ features: [ "Audio", "Debug.Video.HKSV.Telemetry" ] });
+    const sentence = "The hub closed the invented recording with the reason TIMEOUT.";
+    const timedOut = { accessoryUUID: host.accessory.UUID, kind: "recording-timed-out", level: "warning", sensorUUID: "sensor", sentence, tierId: 0 } as const;
+    const unknown = { ...timedOut, cause: "invented-cause", level: "error" } as unknown as CameraProblem;
+    const noPicture = FOOTAGE_UNAVAILABLE + "The camera sent no video before HomeKit stopped waiting.";
+    const written = async (raise: () => void): Promise<string[][]> => {
+
+      const mark = logEntries.length;
+
+      raise();
+      await settle();
+
+      return problemLines(logEntries.slice(mark));
+    };
+    const closed = (streamId: number, segments: number): void => {
+
+      control.endRecording({ outcome: "failed", reason: HDSProtocolSpecificErrorReason.TIMEOUT, segments, streamId });
+    };
+
+    assert.deepEqual(await written(() => tier.raiseProblem({ ...timedOut, cause: "no-picture" })), [ [ "warn", noPicture ], [ "debug", sentence ] ],
+      "a problem with no end before it closes on nothing");
+
+    // Each cause's line, the first as the owner's wording gives its example.
+    const causes = [ [ "no-keyframe", "The camera's video could not be decoded before HomeKit stopped waiting." ],
+      [ "no-picture", "The camera sent no video before HomeKit stopped waiting." ],
+      [ "no-segment", "The footage was not ready before HomeKit stopped waiting." ] ] as const;
+
+    for(const [ index, [ cause, reason ] ] of causes.entries()) {
+
+      const streamId = 3 + index;
+
+      control.startRecording({ streamId });
+      clock.advance(11204);
+
+      // eslint-disable-next-line no-await-in-loop -- Each close follows the one before it, its problem taking the telemetry its own end kept.
+      const told = await written(() => {
+
+        closed(streamId, 0);
+        tier.raiseProblem({ ...timedOut, cause });
+      });
+
+      assert.deepEqual(told, [ [ "warn", FOOTAGE_UNAVAILABLE + reason + " (stream: " + streamId.toString() + ", duration: 11.204s, segments: 0)" ],
+        [ "debug", sentence ] ], "the " + cause + " line closes on its end's telemetry");
+    }
+
+    assert.deepEqual(await written(() => tier.raiseProblem({ ...timedOut, cause: "no-picture" })), [ [ "warn", noPicture ], [ "debug", sentence ] ],
+      "which the problem took, leaving none for the next problem");
+
+    control.startRecording({ streamId: 6 });
+    clock.advance(2500);
+
+    assert.deepEqual(await written(() => {
+
+      closed(6, 2);
+      tier.raiseProblem(timedOut);
+    }), [ [ "info", "HKSV: event footage ended early. The request timed out. (stream: 6, duration: 2.500s, segments: 2)" ], [ "debug", sentence ] ],
+    "the line naming no cause closes on it");
+
+    control.startRecording({ streamId: 7 });
+    clock.advance(1000);
+
+    assert.deepEqual(await written(() => {
+
+      closed(7, 1);
+      tier.raiseProblem(unknown);
+    }), [[ "error", sentence + " (stream: 7, duration: 1.000s, segments: 1)" ]], "and so does HAP-NodeJS's sentence for a cause this build does not know");
+
+    control.startRecording({ streamId: 8 });
+    control.startRecording({ streamId: 20 });
+    closed(8, 0);
+    clock.advance(500);
+
+    assert.deepEqual(await written(() => {
+
+      closed(20, 1);
+      tier.raiseProblem({ ...timedOut, cause: "no-picture" });
+    }), [ [ "warn", noPicture + " (stream: 20, duration: 0.500s, segments: 1)" ], [ "debug", sentence ] ],
+    "a later TIMEOUT close keeps its own telemetry in place of an earlier one no problem took");
+
+    control.startRecording({ streamId: 9 });
+    closed(9, 0);
+    control.startRecording({ streamId: 10 });
+
+    assert.deepEqual(await written(() => tier.raiseProblem({ ...timedOut, cause: "no-picture" })), [ [ "warn", noPicture ], [ "debug", sentence ] ],
+      "the next recording drops the telemetry no problem took");
+
+    control.endRecording({ outcome: "ended", segments: 1, streamId: 10 });
+    host.isOnline = false;
+    delegate.noteSourceChanged();
+    control.startRecording({ streamId: 11 });
+
+    assert.deepEqual(await written(() => {
+
+      closed(11, 0);
+      tier.raiseProblem({ ...timedOut, cause: "no-picture" });
+    }), [ [ "debug", noPicture + " (stream: 11, duration: 0.000s, segments: 0)" ], [ "debug", sentence ] ], "a line written at debug closes on it too");
+
+    control.startRecording({ streamId: 12 });
+
+    assert.deepEqual(await written(() => {
+
+      closed(12, 0);
+      tier.raiseProblem(unknown);
+    }), [[ "debug", sentence + " (stream: 12, duration: 0.000s, segments: 0)" ]], "and so does HAP-NodeJS's sentence written at debug");
+  });
+
+  // The timed-out lines go quiet as the ended-early lines do, and a declined recording, which no outage explains, is told still.
+  test("a timed-out recording is told at debug while the source is away or the controller is not running, and a declined one is told at warn still", async () => {
+
+    const target = buildDelegate();
+    const problem = { accessoryUUID: target.host.accessory.UUID, level: "warning", sensorUUID: "sensor", tierId: 0 } as const;
+
+    target.host.isOnline = false;
+    target.delegate.noteSourceChanged();
+
+    const away = target.logEntries.length;
+
+    target.tier.raiseProblem({ ...problem, cause: "no-picture", kind: "recording-timed-out", sentence: "The invented timed-out recording." });
+    target.tier.raiseProblem({ ...problem, kind: "recording-timed-out", sentence: "The invented timed-out recording that sent a segment." });
+    target.tier.raiseProblem({ ...problem, cause: "invented-cause", kind: "recording-timed-out", level: "error",
+      sentence: "The invented timed-out recording of an unknown cause." } as unknown as CameraProblem);
+    target.tier.raiseProblem({ ...problem, cause: "buffer-filling", kind: "recording-declined", sentence: "The invented declined recording." });
+    await settle();
+
+    assert.deepEqual(problemLines(target.logEntries.slice(away)), [
+
+      [ "debug", FOOTAGE_UNAVAILABLE + "The camera sent no video before HomeKit stopped waiting." ],
+      [ "debug", "The invented timed-out recording." ],
+      [ "debug", "HKSV: event footage ended early. The request timed out." ],
+      [ "debug", "The invented timed-out recording that sent a segment." ],
+      [ "debug", "The invented timed-out recording of an unknown cause." ],
+      [ "warn", FOOTAGE_UNAVAILABLE + "The camera's footage was not ready yet." ],
+      [ "debug", "The invented declined recording." ]
+    ], "an away source writes every timed-out line at debug, and the declined recording at warn");
+
+    target.host.isOnline = true;
+    target.delegate.noteSourceChanged();
+    target.nvr.phase = "rebooting";
+
+    const rebooting = target.logEntries.length;
+
+    target.tier.raiseProblem({ ...problem, cause: "no-keyframe", kind: "recording-timed-out", sentence: "The invented timed-out recording." });
+    await settle();
+
+    assert.deepEqual(problemLines(target.logEntries.slice(rebooting)), [ [ "debug", FOOTAGE_UNAVAILABLE +
+      "The camera's video could not be decoded before HomeKit stopped waiting." ], [ "debug", "The invented timed-out recording." ] ],
+    "and so does a controller that is not running");
+  });
+
+  test("the acknowledgment is written once each time recording turns on, as the served stream delivers after it turns on or as it turns on while delivering",
     async () => {
 
-      const target = buildDelegate();
-      const acknowledgment = "HKSV: High [HEVC], recording 1920x1080@30fps at 4 Mbps.";
+      const target = buildDelegate({ selection: TIMESHIFTED });
+      const acknowledgment = TIMESHIFTED_ACKNOWLEDGMENT;
 
       switchRecording(target.control, false);
       switchRecording(target.control, true);
 
-      assert.equal(logCount(target.logEntries, "info", "HKSV: High"), 0, "nothing is acknowledged before the recorded stream delivers");
+      assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 0, "nothing is acknowledged before the served stream delivers");
 
       const { feed } = demandWithFeed(target, 0);
 
@@ -842,7 +1613,7 @@ describe("the tier delegate's recordings", () => {
       feed.push(segment());
       await settle();
 
-      assert.deepEqual(lines(target.logEntries, "info", "HKSV: High"), [acknowledgment], "the recorded stream's first segment acknowledges it once");
+      assert.deepEqual(lines(target.logEntries, "info", HIGH_ACKNOWLEDGED), [acknowledgment], "the served stream's first segment acknowledges it once");
 
       switchRecording(target.control, false);
       switchRecording(target.control, true);
@@ -855,9 +1626,9 @@ describe("the tier delegate's recordings", () => {
       assert.equal(logCount(target.logEntries, "info", acknowledgment), 2, "and a later segment writes nothing more");
     });
 
-  test("a selection recording Medium names the channel named Medium in the acknowledgment", async () => {
+  test("a selection making Medium the best available channel and keeping it running names the channel named Medium in the acknowledgment", async () => {
 
-    const target = buildDelegate({ selection: { alwaysOn: [], available: [ "HIGH", "MEDIUM", "LOW" ], recorded: "MEDIUM" } });
+    const target = buildDelegate({ selection: { available: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"] } });
 
     switchRecording(target.control, false);
     switchRecording(target.control, true);
@@ -867,8 +1638,8 @@ describe("the tier delegate's recordings", () => {
     feed.push(segment());
     await settle();
 
-    assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), ["HKSV: Medium [HEVC], recording 1280x720@25fps at 1.5 Mbps."],
-      "the recorded stream's first segment acknowledges recording from Medium");
+    assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), ["HKSV: \u{1F39E}\u{FE0F} Medium [HEVC], event footage at 1280x720@25fps, 1.5 Mbps."],
+      "the served stream's first segment acknowledges recording from Medium");
   });
 
   test("a first change that finds recording off writes no line, and recording turning off writes the disable line and clears Motion Detected", () => {
@@ -892,14 +1663,14 @@ describe("the tier delegate's recordings", () => {
     assert.equal(logCount(target.logEntries, "info", DELEGATE_LINES.recordingDisabled), 1, "a reading that stays off writes nothing more");
   });
 
-  test("a restore that reads recording on owes the acknowledgment, written as the recorded stream delivers its first segment", async () => {
+  test("a restore that reads recording on owes the acknowledgment, written as the served stream delivers its first segment", async () => {
 
-    const target = buildDelegate();
+    const target = buildDelegate({ selection: TIMESHIFTED });
 
     restoreOperatingMode(target.control, { eventSnapshotsActive: true, homeKitCameraActive: true, periodicSnapshotsActive: true, recordingActive: true,
       recordingAudioActive: true });
 
-    assert.equal(logCount(target.logEntries, "info", "HKSV: High"), 0, "the restore writes nothing itself");
+    assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 0, "the restore writes nothing itself");
 
     const { feed } = demandWithFeed(target, 0);
 
@@ -907,29 +1678,30 @@ describe("the tier delegate's recordings", () => {
     feed.push(segment());
     await settle();
 
-    assert.deepEqual(lines(target.logEntries, "info", "HKSV: High"), ["HKSV: High [HEVC], recording 1920x1080@30fps at 4 Mbps."],
-      "the recorded stream's first segment acknowledges it once");
+    assert.deepEqual(lines(target.logEntries, "info", HIGH_ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT],
+      "the served stream's first segment acknowledges it once");
   });
 
-  test("recording turned on by a write, as the first change the delegate hears and with the recorded stream already delivering, acknowledges at once", async () => {
+  test("recording turned on by a write, as the first change the delegate hears and with the served stream already delivering, acknowledges at once", async () => {
 
-    const target = buildDelegate();
+    const target = buildDelegate({ selection: TIMESHIFTED });
     const { feed } = demandWithFeed(target, 0);
 
     feed.push(segment());
     await settle();
 
-    assert.equal(logCount(target.logEntries, "info", "HKSV: High"), 0, "nothing is acknowledged before recording turns on");
+    assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 0, "nothing is acknowledged before recording turns on");
 
     target.control.recordingAllowed = true;
     target.control.changeOperatingMode({ field: "recordingActive", reason: "write", value: true });
 
-    assert.deepEqual(lines(target.logEntries, "info", "HKSV: High"), ["HKSV: High [HEVC], recording 1920x1080@30fps at 4 Mbps."], "the write acknowledges it at once");
+    assert.deepEqual(lines(target.logEntries, "info", HIGH_ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT],
+      "the write acknowledges it at once");
 
     feed.push(segment());
     await settle();
 
-    assert.equal(logCount(target.logEntries, "info", "HKSV: High"), 1, "and a later segment writes nothing more");
+    assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 1, "and a later segment writes nothing more");
   });
 
   test("recording turned off by a write after a restore writes the disable line and clears Motion Detected", () => {
@@ -946,49 +1718,146 @@ describe("the tier delegate's recordings", () => {
     assert.equal(motion?.getCharacteristic(target.tier.hap.Characteristic.MotionDetected).value, false, "and clears Motion Detected");
   });
 
-  test("the deferral pair is written at warn as the camera goes away and its recorded stream next delivers, and at debug for a disruption the controller expected",
-    async () => {
+  /* Event footage paused for a camera is told by its cause. A camera offline while its controller is reachable pauses at warn in the camera's words and resumes at
+   * info as its served stream next delivers. A controller out of reach is the controller's to tell once for every camera, which leaves the camera's own pair at
+   * debug, and a camera still offline once the controller is back is the camera's again, its pause told at warn then. A pause that opens or becomes the camera's
+   * inside a disruption the controller expects, a reboot's settling tail among them, is told at debug with its resume. Each row moves the camera's record and the
+   * controller's connection, the facts the cause is read from.
+   */
+  test("a camera offline while its controller is reachable pauses event footage at warn and resumes it at info as its served stream delivers", async () => {
 
-      const organic = buildDelegate();
+    const target = buildDelegate({ selection: TIMESHIFTED });
 
-      switchRecording(organic.control, true);
-      organic.host.isOnline = false;
-      organic.delegate.noteSourceChanged();
-      organic.delegate.noteSourceChanged();
+    switchRecording(target.control, true);
+    target.host.isOnline = false;
+    target.delegate.noteSourceChanged();
+    target.delegate.noteSourceChanged();
 
-      assert.equal(logCount(organic.logEntries, "warn", DELEGATE_LINES.recordingDeferred), 1, "a camera going away defers recording once");
+    assert.equal(logCount(target.logEntries, "warn", DELEGATE_LINES.recordingPausedCamera), 1, "a camera going offline pauses event footage once");
 
-      organic.host.isOnline = true;
-      organic.delegate.noteSourceChanged();
+    target.host.isOnline = true;
+    target.delegate.noteSourceChanged();
 
-      const { feed } = demandWithFeed(organic, 0);
+    const { feed } = demandWithFeed(target, 0);
+
+    feed.push(segment());
+    await settle();
+
+    assert.equal(logCount(target.logEntries, "info", DELEGATE_LINES.recordingResumed), 1, "the served stream's next delivery resumes it at info");
+  });
+
+  for(const expected of [ true, false ]) {
+
+    const label = expected ? "an induced reboot" : "an organic loss";
+
+    test("a controller out of reach pauses and resumes the camera's event footage at debug, through " + label, async () => {
+
+      const target = buildDelegate({ selection: TIMESHIFTED });
+
+      switchRecording(target.control, true);
+      target.nvr.phase = expected ? "rebooting" : "running";
+      target.nvr.client.connection.isLost = !expected;
+      target.nvr.client.connection.isRebooting = expected;
+      target.delegate.noteSourceChanged();
+
+      assert.equal(logCount(target.logEntries, "debug", DELEGATE_LINES.recordingPausedController), 1, label + ": the camera's pause goes to debug");
+
+      target.nvr.phase = "running";
+      target.nvr.client.connection.isLost = false;
+      target.nvr.client.connection.isRebooting = false;
+      target.delegate.noteSourceChanged();
+
+      const { feed } = demandWithFeed(target, 0);
 
       feed.push(segment());
       await settle();
 
-      assert.equal(logCount(organic.logEntries, "warn", DELEGATE_LINES.recordingResumed), 1, "the recorded stream's next delivery starts it");
-
-      const expected = buildDelegate();
-
-      switchRecording(expected.control, true);
-      expected.nvr.phase = "rebooting";
-      expected.nvr.client.connection.isRebooting = true;
-      expected.delegate.noteSourceChanged();
-
-      assert.equal(logCount(expected.logEntries, "debug", DELEGATE_LINES.recordingDeferred), 1, "an expected disruption defers at debug");
-
-      expected.nvr.phase = "running";
-      expected.nvr.client.connection.isRebooting = false;
-      expected.delegate.noteSourceChanged();
-
-      const resumed = demandWithFeed(expected, 0);
-
-      resumed.feed.push(segment());
-      await settle();
-
-      assert.equal(logCount(expected.logEntries, "debug", DELEGATE_LINES.recordingResumed), 1, "and starts at debug");
-      assert.equal(logCount(expected.logEntries, "warn", "HomeKit Secure Video event recording"), 0, "with nothing at warn");
+      assert.equal(logCount(target.logEntries, "debug", DELEGATE_LINES.recordingResumed), 1, label + ": and so does its resume");
+      assert.equal(lines(target.logEntries, "warn", "HKSV").length + logCount(target.logEntries, "info", DELEGATE_LINES.recordingResumed), 0,
+        label + ": with nothing above debug");
     });
+  }
+
+  test("a camera still offline once its controller is reachable again pauses its event footage at warn then, and resumes at info", async () => {
+
+    const target = buildDelegate({ selection: TIMESHIFTED });
+
+    switchRecording(target.control, true);
+    target.nvr.client.connection.isLost = true;
+    target.delegate.noteSourceChanged();
+    target.host.isOnline = false;
+    target.delegate.noteSourceChanged();
+
+    assert.equal(lines(target.logEntries, "warn", "HKSV").length, 0, "nothing reaches warn while the controller is out of reach");
+
+    target.nvr.client.connection.isLost = false;
+    target.delegate.noteSourceChanged();
+    target.delegate.noteSourceChanged();
+
+    assert.deepEqual(lines(target.logEntries, "warn", "HKSV"), [DELEGATE_LINES.recordingPausedCamera], "the camera's pause is told once the controller is back");
+
+    target.host.isOnline = true;
+    target.delegate.noteSourceChanged();
+
+    const { feed } = demandWithFeed(target, 0);
+
+    feed.push(segment());
+    await settle();
+
+    assert.equal(logCount(target.logEntries, "info", DELEGATE_LINES.recordingResumed), 1, "and its resume at info");
+  });
+
+  test("a camera offline inside an observed reboot's settling tail with its controller reachable pauses and resumes its event footage at debug", async () => {
+
+    const target = buildDelegate({ selection: TIMESHIFTED });
+
+    switchRecording(target.control, true);
+    target.nvr.lastRebootObservedAt = target.nvr.platform.clock.now();
+    target.host.isOnline = false;
+    target.delegate.noteSourceChanged();
+
+    assert.equal(logCount(target.logEntries, "debug", DELEGATE_LINES.recordingPausedCamera), 1, "the camera's pause goes to debug inside the tail");
+
+    target.host.isOnline = true;
+    target.delegate.noteSourceChanged();
+
+    const { feed } = demandWithFeed(target, 0);
+
+    feed.push(segment());
+    await settle();
+
+    assert.equal(logCount(target.logEntries, "debug", DELEGATE_LINES.recordingResumed), 1, "and so does its resume");
+    assert.equal(lines(target.logEntries, "warn", "HKSV").length + logCount(target.logEntries, "info", DELEGATE_LINES.recordingResumed), 0,
+      "with nothing above debug");
+  });
+
+  test("a controller's pause that becomes the camera's inside an observed reboot's settling tail is told at debug, and resumes at debug", async () => {
+
+    const target = buildDelegate({ selection: TIMESHIFTED });
+
+    switchRecording(target.control, true);
+    target.nvr.client.connection.isLost = true;
+    target.delegate.noteSourceChanged();
+    target.host.isOnline = false;
+    target.delegate.noteSourceChanged();
+    target.nvr.lastRebootObservedAt = target.nvr.platform.clock.now();
+    target.nvr.client.connection.isLost = false;
+    target.delegate.noteSourceChanged();
+
+    assert.equal(logCount(target.logEntries, "debug", DELEGATE_LINES.recordingPausedCamera), 1, "the camera's pause goes to debug as it becomes the camera's");
+
+    target.host.isOnline = true;
+    target.delegate.noteSourceChanged();
+
+    const { feed } = demandWithFeed(target, 0);
+
+    feed.push(segment());
+    await settle();
+
+    assert.equal(logCount(target.logEntries, "debug", DELEGATE_LINES.recordingResumed), 1, "and so does its resume");
+    assert.equal(lines(target.logEntries, "warn", "HKSV").length + logCount(target.logEntries, "info", DELEGATE_LINES.recordingResumed), 0,
+      "with nothing above debug");
+  });
 
   test("no deferral is written for a codec leaving HEVC, a recovering blip, a shutdown, or recording switched off", () => {
 
@@ -1026,7 +1895,7 @@ describe("the tier delegate's recordings", () => {
     for(const [ label, target ] of [ [ "the codec", codec ], [ "a recovering blip", blip ], [ "a shutdown", stopped ], [ "recording off", off ],
       [ "recording never turned on", never ] ] as const) {
 
-      assert.equal(logCount(target.logEntries, "warn", "deferred") + logCount(target.logEntries, "debug", "deferred"), 0, label + " defers nothing");
+      assert.equal(logCount(target.logEntries, "warn", "unavailable until") + logCount(target.logEntries, "debug", "unavailable until"), 0, label + " pauses nothing");
     }
 
     assert.deepEqual(codec.control.sourceStates, [ "available", "away" ], "the codec takes the camera away");
@@ -1037,12 +1906,12 @@ describe("the tier delegate's recordings", () => {
 
     const { control, host } = buildDelegate();
 
-    control.startRecording({ streamId: 12, tierId: 0 });
+    control.startRecording({ streamId: 12 });
 
     assert.deepEqual(host.setStatusLedCalls, [], "a recording's start lights nothing with the light off");
 
     host.statusLed = true;
-    control.endRecording({ outcome: "ended", segments: 2, streamId: 12, tierId: 0 });
+    control.endRecording({ outcome: "ended", segments: 2, streamId: 12 });
 
     assert.deepEqual(host.setStatusLedCalls, [], "and its end darkens nothing with the light on");
   });
@@ -1051,9 +1920,9 @@ describe("the tier delegate's recordings", () => {
 
     const quiet = buildDelegate();
 
-    quiet.control.startRecording({ streamId: 13, tierId: 0 });
+    quiet.control.startRecording({ streamId: 13 });
     publishRecordingEnded(quiet, { streamId: 13 });
-    quiet.control.endRecording({ outcome: "ended", segments: 3, streamId: 13, tierId: 0 });
+    quiet.control.endRecording({ outcome: "ended", segments: 3, streamId: 13 });
 
     assert.equal(logCount(quiet.logEntries, "info", "HKSV: transmitted"), 0, "the log option off tells nothing");
 
@@ -1061,23 +1930,23 @@ describe("the tier delegate's recordings", () => {
 
     switchedOff.host.hints.logHksv = true;
     switchedOff.host.accessory.context.hksvRecordingDisabled = true;
-    switchedOff.control.startRecording({ streamId: 14, tierId: 0 });
+    switchedOff.control.startRecording({ streamId: 14 });
     publishRecordingEnded(switchedOff, { streamId: 14 });
-    switchedOff.control.endRecording({ outcome: "ended", segments: 3, streamId: 14, tierId: 0 });
+    switchedOff.control.endRecording({ outcome: "ended", segments: 3, streamId: 14 });
 
     assert.equal(logCount(switchedOff.logEntries, "info", "HKSV: transmitted"), 0, "and neither does the camera's recording switch off");
   });
 
-  test("recording turned off while the camera is away closes the deferral, and the camera's return and its recorded stream's delivery write no started line",
+  test("recording turned off while the camera is away closes the deferral, and the camera's return and its served stream's delivery write no started line",
     async () => {
 
-      const target = buildDelegate();
+      const target = buildDelegate({ selection: TIMESHIFTED });
 
       switchRecording(target.control, true);
       target.host.isOnline = false;
       target.delegate.noteSourceChanged();
 
-      assert.equal(logCount(target.logEntries, "warn", DELEGATE_LINES.recordingDeferred), 1, "the camera going away defers recording");
+      assert.equal(logCount(target.logEntries, "warn", DELEGATE_LINES.recordingPausedCamera), 1, "the camera going away pauses event footage");
 
       switchRecording(target.control, false);
       target.host.isOnline = true;
@@ -1088,13 +1957,13 @@ describe("the tier delegate's recordings", () => {
       feed.push(segment());
       await settle();
 
-      assert.equal(logCount(target.logEntries, "warn", DELEGATE_LINES.recordingResumed) + logCount(target.logEntries, "debug", DELEGATE_LINES.recordingResumed), 0,
-        "nothing waits to record, so nothing is said to start");
+      assert.equal(lines(target.logEntries, "info", DELEGATE_LINES.recordingResumed).length + logCount(target.logEntries, "debug", DELEGATE_LINES.recordingResumed), 0,
+        "nothing waits to record, so nothing is said to resume");
     });
 
-  test("a later demand on the recorded tier after the acknowledgment acknowledges nothing more", async () => {
+  test("a later demand on the served tier after the acknowledgment acknowledges nothing more", async () => {
 
-    const target = buildDelegate();
+    const target = buildDelegate({ selection: TIMESHIFTED });
 
     switchRecording(target.control, true);
 
@@ -1103,7 +1972,7 @@ describe("the tier delegate's recordings", () => {
     first.feed.push(segment());
     await settle();
 
-    assert.equal(logCount(target.logEntries, "info", "HKSV: High"), 1, "the recorded stream's first segment acknowledges recording");
+    assert.deepEqual(lines(target.logEntries, "info", HIGH_ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT], "the served stream's first segment acknowledges recording");
 
     first.stream.release();
 
@@ -1112,23 +1981,84 @@ describe("the tier delegate's recordings", () => {
     second.feed.push(segment());
     await settle();
 
-    assert.equal(logCount(target.logEntries, "info", "HKSV: High"), 1, "and the next demand's first segment acknowledges nothing more");
+    assert.deepEqual(lines(target.logEntries, "info", HIGH_ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT],
+      "and the next demand's first segment acknowledges nothing more");
   });
 
-  test("a first segment on an unrecorded tier acknowledges nothing, and the recorded tier's first segment still does", async () => {
+  test("a first segment on a recorded tier other than the served one acknowledges nothing, and the served tier's first segment still does", async () => {
 
-    const target = buildDelegate();
+    const target = buildDelegate({ selection: TIMESHIFTED });
 
     switchRecording(target.control, true);
-    demandWithFeed(target, 1).feed.push(segment());
+
+    const medium = demandWithFeed(target, 1);
+
+    medium.feed.push(segment());
     await settle();
 
-    assert.equal(logCount(target.logEntries, "info", "HKSV: High"), 0, "an unrecorded tier's delivery acknowledges nothing");
+    assert.deepEqual([ medium.stream.tier.recorded, medium.stream.events.length ], [ true, 1 ], "the vacuity guard: the delegate wrote the recorded Medium's segment");
+    assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 0, "a recorded tier other than the served one acknowledges nothing as it delivers");
 
     demandWithFeed(target, 0).feed.push(segment());
     await settle();
 
-    assert.equal(logCount(target.logEntries, "info", "HKSV: High"), 1, "and the recorded tier's acknowledges recording once");
+    assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 1, "and the served tier's acknowledges recording once");
+  });
+
+  /* A recorded tier other than the served one readies nothing as it delivers first, and its demand's end clears no readiness the served tier's delivery set: Low
+   * delivers first and ends with recording owed, the served High's delivery then acknowledges recording, and Low delivering and ending again leaves High ready, which
+   * recording turning on again acknowledges at once.
+   */
+  test("a recorded tier other than the served one delivering first and then ending neither readies recording nor clears the served tier's readiness", async () => {
+
+    const target = buildDelegate({ selection: TIMESHIFTED });
+
+    switchRecording(target.control, true);
+
+    const low = demandWithFeed(target, 2);
+
+    low.feed.push(segment());
+    await settle();
+    low.stream.release();
+    await settle();
+
+    assert.deepEqual([ low.stream.tier.recorded, low.stream.events.length ], [ true, 1 ], "the vacuity guard: the delegate wrote the recorded Low's segment");
+    assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 0, "Low delivering first and ending acknowledges nothing");
+
+    demandWithFeed(target, 0).feed.push(segment());
+    await settle();
+
+    assert.deepEqual(lines(target.logEntries, "info", HIGH_ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT], "the served High's delivery acknowledges recording once");
+
+    const again = demandWithFeed(target, 2);
+
+    again.feed.push(segment());
+    await settle();
+    again.stream.release();
+    await settle();
+    switchRecording(target.control, false);
+    switchRecording(target.control, true);
+
+    assert.equal(logCount(target.logEntries, "info", TIMESHIFTED_ACKNOWLEDGMENT), 2,
+      "and Low ending again leaves High ready, which recording turning on acknowledges at once");
+  });
+
+  // The stack's recording events name every tier the camera records, in the order the recording option names them, and the delegate reads a recording by its stream.
+  test("a recording's start and end name every tier the camera records, and the recording is in flight between them", () => {
+
+    const target = buildDelegate({ selection: { available: [ "MEDIUM", "LOW" ], timeshift: ["LOW"] } });
+    const events: [ string, readonly number[] ][] = [];
+
+    target.control.on("recording-started", (start: CameraRecordingStart) => events.push([ "started", start.tierIds ]));
+    target.control.on("recording-ended", (end: CameraRecordingEnd) => events.push([ "ended", end.tierIds ]));
+    target.control.startRecording({ streamId: 30 });
+
+    assert.equal(target.delegate.isRecordingTransmitting, true, "the recording is in flight");
+
+    target.control.endRecording({ outcome: "ended", segments: 1, streamId: 30 });
+
+    assert.deepEqual(events, [ [ "started", [ 1, 2 ] ], [ "ended", [ 1, 2 ] ] ], "each event names Medium and Low, the tiers the camera records");
+    assert.equal(target.delegate.isRecordingTransmitting, false, "and its end releases it");
   });
 
   // The stack asks the recording options whether to record before it answers a hub's open, and a recording they decline is refused with no event at all.
@@ -1138,7 +2068,7 @@ describe("the tier delegate's recordings", () => {
 
     declined.host.hints.hksvRecordingIndicator = true;
     declined.host.accessory.context.hksvRecordingDisabled = true;
-    declined.control.startRecording({ streamId: 15, tierId: 0 });
+    declined.control.startRecording({ streamId: 15 });
 
     assert.equal(declined.delegate.isRecordingTransmitting, false, "a declined recording is not in flight");
     assert.deepEqual(declined.host.setStatusLedCalls, [], "and lights nothing");
@@ -1146,10 +2076,280 @@ describe("the tier delegate's recordings", () => {
     const allowed = buildDelegate();
 
     allowed.host.hints.hksvRecordingIndicator = true;
-    allowed.control.startRecording({ streamId: 16, tierId: 0 });
+    allowed.control.startRecording({ streamId: 16 });
 
     assert.equal(allowed.delegate.isRecordingTransmitting, true, "a recording the switch allows is in flight");
     assert.deepEqual(allowed.host.setStatusLedCalls, [true], "and lights the status light");
+  });
+});
+
+/* A camera that buffers no tier records each tier on demand, its served tier among them, which has its stream started only for a recording or a view and leaves the
+ * served tier reading ready from the source rather than from that stream: recording turning on is acknowledged at once while the source reads available and owed
+ * otherwise, an owed acknowledgment and paused event footage are written as the source turns available, and a segment of the served tier writes neither. No
+ * acknowledgment carries a marker.
+ */
+describe("the tier delegate recording on demand", () => {
+
+  // The catalog's default selection, every quality available and the timeshift option off, which keeps nothing running and records every tier on demand.
+  const ON_DEMAND: TierSelection = { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: null };
+
+  // The acknowledgment a camera recording on demand writes at the defaults, in the owner's words.
+  const ACKNOWLEDGMENT = "HKSV: High [HEVC], event footage at 1920x1080@30fps, 4 Mbps.";
+
+  test("the recording option names every tier on demand and no prebuffer, with the sensor and the recording switch as on every camera, and no tier is kept running",
+    () => {
+
+      const { control, host } = buildDelegate({ selection: ON_DEMAND });
+      const capabilities = control.options?.cameraCapabilities;
+      const recording = capabilities?.recording;
+
+      assert.ok(capabilities && (recording !== undefined) && (recording !== false), "the controller was built for the stack, with recording options");
+      assert.deepEqual(recording.tiers, [ { id: 0, onDemand: true }, { id: 1, onDemand: true }, { id: 2, onDemand: true } ],
+        "the recording option names every tier on demand");
+      assert.deepEqual([ "mode" in recording, "prebuffer" in recording ], [ false, false ], "and carries no mode and no prebuffer");
+      assert.deepEqual(capabilities.videoSensors.map(({ uuid }) => uuid), [recording.sensorUUID], "it names the camera's sensor");
+      assert.deepEqual(capabilities.videoSensors[0]?.tiers.map(({ keepRunning }) => keepRunning), [ undefined, undefined, undefined ],
+        "no tier is marked to keep running, the served one among them");
+
+      const shouldRecord = recording.shouldRecord;
+
+      assert.ok(shouldRecord, "the recording options carry the plugin's recording switch");
+
+      const start = { sensorUUID: "sensor", streamId: 1, tierIds: [ 0, 1, 2 ] as const };
+
+      assert.equal(shouldRecord(start), true, "a camera records while its recording switch is on");
+
+      host.accessory.context.hksvRecordingDisabled = true;
+
+      assert.equal(shouldRecord(start), false, "and not while it is off");
+    });
+
+  /* The delegate reads every tier's supply and the served tier from the description it builds the controller with, which the timeshift list decides: each
+   * timeshifted tier is buffered and kept running, every other tier is on demand, and the served tier is the best buffered one, or the best where none is. The
+   * recording option and the tiers HAP-NodeJS keeps running therefore always agree, the prebuffer is stated exactly where a tier is buffered, and the acknowledgment
+   * names the served tier, led by the film frames exactly where it is buffered: written at once and unmarked on demand, and marked once the served stream delivers.
+   * Low alone timeshifted serves Low, though High and Medium are recorded too.
+   */
+  test("a camera records every tier, buffering each the timeshift list names with the prebuffer, and acknowledges the served tier, marked where it is buffered",
+    async () => {
+
+      const every = [ "HIGH", "MEDIUM", "LOW" ] as const;
+      const LOW_ACKNOWLEDGMENT = "HKSV: \u{1F39E}\u{FE0F} Low [HEVC], event footage at 640x360@15fps, 300 kbps.";
+      const cases: { buffered: number[]; label: string; line: string; recorded: number[]; selection: TierSelection; servedId: number }[] = [
+
+        { buffered: [], label: "the timeshift option off", line: ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: { available: every, timeshift: null }, servedId: 0 },
+        { buffered: [], label: "an emptied timeshift list", line: ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: { available: every, timeshift: [] }, servedId: 0 },
+        { buffered: [0], label: "High listed", line: TIMESHIFTED_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: { available: every, timeshift: ["HIGH"] },
+          servedId: 0 },
+        { buffered: [2], label: "Low alone listed", line: LOW_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: { available: every, timeshift: ["LOW"] }, servedId: 2 },
+        { buffered: [ 0, 1, 2 ], label: "every quality listed", line: TIMESHIFTED_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ],
+          selection: { available: every, timeshift: every }, servedId: 0 },
+        { buffered: [1], label: "Medium the best available and listed", line: "HKSV: \u{1F39E}\u{FE0F} Medium [HEVC], event footage at 1280x720@25fps, 1.5 Mbps.",
+          recorded: [ 1, 2 ], selection: { available: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"] }, servedId: 1 },
+        { buffered: [2], label: "Medium the best available and Low listed", line: LOW_ACKNOWLEDGMENT, recorded: [ 1, 2 ],
+          selection: { available: [ "MEDIUM", "LOW" ], timeshift: ["LOW"] }, servedId: 2 }
+      ];
+
+      for(const { buffered, label, line, recorded, selection, servedId } of cases) {
+
+        const target = buildDelegate({ selection });
+        const capabilities = target.control.options?.cameraCapabilities;
+        const recording = capabilities?.recording;
+        const tiers = capabilities?.videoSensors[0]?.tiers ?? [];
+
+        assert.ok((recording !== undefined) && (recording !== false), label + ": the vacuity guard: the controller was built with recording options");
+        assert.deepEqual(recording.tiers, recorded.map((id) => (buffered.includes(id) ? { id } : { id, onDemand: true })),
+          label + ": the recording option names each recorded tier, each timeshifted one buffered and every other on demand");
+        assert.deepEqual(tiers.filter(({ keepRunning }) => keepRunning === true).map(({ id }) => id), buffered,
+          label + ": the buffered tiers alone are marked to keep running");
+        assert.equal(recording.prebuffer, (buffered.length > 0) ? PROTECT_HKSV_PREBUFFER : undefined,
+          label + ": the prebuffer is stated exactly where a tier is buffered");
+        assert.equal("mode" in recording, false, label + ": and no mode is named");
+
+        switchRecording(target.control, true);
+
+        assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), buffered.includes(servedId) ? [] : [line],
+          label + ": recording turning on is acknowledged at once where the served tier is on demand alone, a buffered served tier's stream not yet delivered");
+
+        demandWithFeed(target, servedId).feed.push(segment());
+        // eslint-disable-next-line no-await-in-loop -- Each camera's served stream delivers in turn.
+        await settle();
+
+        assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), [line], label + ": and the acknowledgment names the served tier once, led by the film frames " +
+          "exactly where the served tier is buffered");
+      }
+    });
+
+  test("recording turning on while the source reads available is acknowledged at once and unmarked, and a segment of the served tier writes nothing more",
+    async () => {
+
+      const target = buildDelegate({ selection: ON_DEMAND });
+
+      assert.equal(lines(target.logEntries, "info", "HKSV: ").length, 0, "the source stated available as the delegate is built writes nothing");
+
+      switchRecording(target.control, true);
+
+      assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), [ACKNOWLEDGMENT], "recording turning on acknowledges it at once, unmarked");
+
+      const { feed } = demandWithFeed(target, 0);
+
+      feed.push(segment());
+      feed.push(segment());
+      await settle();
+
+      assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), [ACKNOWLEDGMENT], "the served tier's stream acknowledges nothing more");
+
+      switchRecording(target.control, false);
+      switchRecording(target.control, true);
+
+      assert.equal(logCount(target.logEntries, "info", ACKNOWLEDGMENT), 2, "and recording turning on again acknowledges it again at once");
+    });
+
+  // The source recovering or away leaves the served tier unready, and only the source reading available again writes what recording turning on owed.
+  for(const label of [ "recovering", "away" ] as const) {
+
+    // Move the row's fact: the controller's connection for a recovering source, and the camera's connection for an absent one.
+    const reach = (target: BuiltDelegate, reachable: boolean): void => {
+
+      if(label === "recovering") {
+
+        target.nvr.client.connection.isHealthy = reachable;
+
+        return;
+      }
+
+      target.host.isOnline = reachable;
+    };
+
+    test("recording turning on while the source reads " + label + " owes the acknowledgment, written once as the source reads available", () => {
+
+      const target = buildDelegate({ selection: ON_DEMAND });
+
+      reach(target, false);
+      target.delegate.noteSourceChanged();
+      switchRecording(target.control, true);
+
+      assert.equal(lines(target.logEntries, "info", "HKSV: ").length, 0, "nothing is acknowledged while the source reads " + label);
+
+      target.delegate.noteSourceChanged();
+
+      assert.equal(lines(target.logEntries, "info", "HKSV: ").length, 0, "nor at a note that leaves it " + label);
+
+      reach(target, true);
+      target.delegate.noteSourceChanged();
+      target.delegate.noteSourceChanged();
+
+      assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), [ACKNOWLEDGMENT], "the source reading available acknowledges it once, unmarked");
+      assert.deepEqual(target.control.sourceStates.slice(-3), [ label, "available", "available" ], "the vacuity guard: the stack took each statement");
+    });
+  }
+
+  /* HAP-NodeJS reads a source stated recovering after away as back in service, where a view can raise the served tier, and the readiness waits for available. The
+   * row owes the acknowledgment while the controller's connection recovers, pauses the footage as the camera goes offline, and brings the camera back while the
+   * connection still recovers, where a view's segment of the served tier arrives.
+   */
+  test("a segment of the served tier writes neither an owed acknowledgment nor paused footage's resume, and the source reading available writes each once",
+    async () => {
+
+      const target = buildDelegate({ selection: ON_DEMAND });
+
+      target.nvr.client.connection.isHealthy = false;
+      target.delegate.noteSourceChanged();
+      switchRecording(target.control, true);
+      target.host.isOnline = false;
+      target.delegate.noteSourceChanged();
+
+      assert.equal(logCount(target.logEntries, "warn", DELEGATE_LINES.recordingPausedCamera), 1, "the camera going offline with recording on pauses its footage");
+
+      target.host.isOnline = true;
+      target.delegate.noteSourceChanged();
+
+      const { feed, stream } = demandWithFeed(target, 0);
+
+      feed.push(segment());
+      await settle();
+
+      assert.deepEqual([ stream.tier.recorded, stream.events.length ], [ true, 1 ], "the vacuity guard: the delegate wrote the served tier's segment");
+      assert.equal(lines(target.logEntries, "info", "HKSV: ").length, 0, "and the segment writes neither line");
+
+      target.nvr.client.connection.isHealthy = true;
+      target.delegate.noteSourceChanged();
+
+      assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), [ DELEGATE_LINES.recordingResumed, ACKNOWLEDGMENT ],
+        "the source reading available resumes the footage and then acknowledges recording, each once");
+      assert.deepEqual(target.control.sourceStates, [ "available", "recovering", "away", "recovering", "available" ],
+        "the vacuity guard: the stack took each statement in turn");
+    });
+
+  test("recording turning off clears the owed acknowledgment, and the source reading available afterward writes none", () => {
+
+    const target = buildDelegate({ selection: ON_DEMAND });
+
+    target.nvr.client.connection.isHealthy = false;
+    target.delegate.noteSourceChanged();
+    switchRecording(target.control, true);
+    switchRecording(target.control, false);
+    target.nvr.client.connection.isHealthy = true;
+    target.delegate.noteSourceChanged();
+
+    assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), [DELEGATE_LINES.recordingDisabled],
+      "recording turning off writes the disable line, and the source reading available afterward acknowledges nothing");
+  });
+
+  test("a camera offline with recording on pauses its event footage at warn and resumes it at info as the source reads available, with no stream running", () => {
+
+    const target = buildDelegate({ selection: ON_DEMAND });
+
+    switchRecording(target.control, true);
+    target.host.isOnline = false;
+    target.delegate.noteSourceChanged();
+
+    assert.equal(logCount(target.logEntries, "warn", DELEGATE_LINES.recordingPausedCamera), 1, "the camera going offline pauses its event footage");
+
+    target.host.isOnline = true;
+    target.delegate.noteSourceChanged();
+    target.delegate.noteSourceChanged();
+
+    assert.equal(logCount(target.logEntries, "info", DELEGATE_LINES.recordingResumed), 1, "the source reading available resumes it once at info");
+    assert.equal(target.control.streams.length, 0, "with no stream of any tier running");
+    assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), [ ACKNOWLEDGMENT, DELEGATE_LINES.recordingResumed ],
+      "recording turning on was acknowledged at once, and nothing more is written");
+  });
+
+  test("a statement the stack refuses writes neither paused footage's resume nor an owed acknowledgment, and the next statement it takes writes each once", () => {
+
+    const target = buildDelegate({ selection: ON_DEMAND });
+    const update = target.control.updateSourceState.bind(target.control);
+
+    target.nvr.client.connection.isHealthy = false;
+    target.delegate.noteSourceChanged();
+    switchRecording(target.control, true);
+    target.host.isOnline = false;
+    target.delegate.noteSourceChanged();
+
+    assert.equal(logCount(target.logEntries, "warn", DELEGATE_LINES.recordingPausedCamera), 1, "the camera going offline with recording on pauses its footage");
+
+    target.control.updateSourceState = (): void => {
+
+      throw new Error("An invented stack fault.");
+    };
+
+    target.host.isOnline = true;
+    target.nvr.client.connection.isHealthy = true;
+    target.delegate.noteSourceChanged();
+
+    assert.equal(logCount(target.logEntries, "error", "Unable to update the camera's state in HomeKit: An invented stack fault."), 1, "the refusal is told at error");
+    assert.equal(lines(target.logEntries, "info", "HKSV: ").length, 0, "and the refused statement writes neither");
+
+    target.control.updateSourceState = update;
+    target.host.isOnline = false;
+    target.delegate.noteSourceChanged();
+    target.host.isOnline = true;
+    target.delegate.noteSourceChanged();
+
+    assert.equal(logCount(target.logEntries, "warn", DELEGATE_LINES.recordingPausedCamera), 1, "the pause still open is not told again");
+    assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), [ DELEGATE_LINES.recordingResumed, ACKNOWLEDGMENT ],
+      "the next statement of available the stack takes resumes the footage and acknowledges recording, each once");
   });
 });
 
@@ -1211,7 +2411,7 @@ describe("the tier delegate's notes and switches", () => {
       unadopted.delegate.noteSourceChanged();
 
       assert.equal(unadopted.control.sourceStates.at(-1), "away", "a camera this controller no longer adopts is stated away");
-      assert.equal(logCount(unadopted.logEntries, "warn", "deferred") + logCount(unadopted.logEntries, "debug", "deferred"), 0, "with no deferral line");
+      assert.equal(logCount(unadopted.logEntries, "warn", "unavailable until") + logCount(unadopted.logEntries, "debug", "unavailable until"), 0, "with no pause line");
 
       const disconnected = buildDelegate();
 
@@ -1220,7 +2420,7 @@ describe("the tier delegate's notes and switches", () => {
       disconnected.delegate.noteSourceChanged();
 
       assert.equal(disconnected.control.sourceStates.at(-1), "away", "a disconnected camera is stated away");
-      assert.equal(logCount(disconnected.logEntries, "warn", DELEGATE_LINES.recordingDeferred), 1, "and defers recording at warn");
+      assert.equal(logCount(disconnected.logEntries, "warn", DELEGATE_LINES.recordingPausedCamera), 1, "and pauses event footage at warn");
     });
 
   test("a reset change and a restore change of the status light and of night vision each ask the camera to put its own state back once", () => {
@@ -1347,14 +2547,14 @@ describe("the tier delegate as the camera leaves service", () => {
 
       target.host.hints.hksvRecordingIndicator = true;
       switchRecording(target.control, recording);
-      target.control.startRecording({ streamId: 21, tierId: 0 });
+      target.control.startRecording({ streamId: 21 });
       target.host.statusLed = true;
       target.host.isOnline = false;
       target.delegate.noteSourceChanged();
 
       assert.equal(target.delegate.isRecordingTransmitting, false, label + ": the note ended the recording");
       assert.deepEqual(target.host.setStatusLedCalls, [ true, false ], label + ": which darkened the status light");
-      assert.equal(logCount(target.logEntries, "error", "ended early"), 0, label + ": and wrote no ended-early line");
+      assert.equal(endedEarlyLines(target.logEntries).length, 0, label + ": and wrote no ended-early line");
     }
   });
 
@@ -1366,7 +2566,7 @@ describe("the tier delegate as the camera leaves service", () => {
       const label = recording ? "with recording on" : "with recording off";
 
       switchRecording(target.control, recording);
-      target.control.startRecording({ streamId: 22, tierId: 0 });
+      target.control.startRecording({ streamId: 22 });
       target.host.ufp = { ...target.host.ufp, videoCodec: "h264" };
       target.host.videoCodecName = "H.264";
       target.delegate.noteSourceChanged();
@@ -1374,7 +2574,7 @@ describe("the tier delegate as the camera leaves service", () => {
       assert.equal(target.delegate.isRecordingTransmitting, false, label + ": the note ended the recording");
       assert.deepEqual(lines(target.logEntries, "warn", "video codec"), [TIER_LINES.codecLeft.replace("%s", "H.264") + " " + TIER_LINES.codecUnavailable],
         label + ": the codec lines are written once");
-      assert.equal(logCount(target.logEntries, "error", "ended early"), 0, label + ": with no ended-early line");
+      assert.equal(endedEarlyLines(target.logEntries).length, 0, label + ": with no ended-early line");
     }
   });
 
@@ -1417,22 +2617,22 @@ describe("the tier delegate as the camera leaves service", () => {
     const allowed = buildDelegate();
 
     switchRecording(allowed.control, true);
-    allowed.control.startRecording({ streamId: 23, tierId: 0 });
+    allowed.control.startRecording({ streamId: 23 });
     allowed.control.unpublish();
 
     assert.equal(allowed.delegate.isRecordingTransmitting, false, "the unpublish ended the recording");
     assert.deepEqual(allowed.control.sourceStates, ["available"], "stating nothing of the source");
-    assert.equal(logCount(allowed.logEntries, "error", "ended early"), 0, "and a recording HomeKit still allows writes no ended-early line");
+    assert.equal(endedEarlyLines(allowed.logEntries).length, 0, "and a recording HomeKit still allows writes no ended-early line");
 
     const stopped = buildDelegate();
 
     switchRecording(stopped.control, true);
-    stopped.control.startRecording({ streamId: 24, tierId: 0 });
+    stopped.control.startRecording({ streamId: 24 });
     switchRecording(stopped.control, false);
     stopped.control.unpublish();
 
-    assert.deepEqual(lines(stopped.logEntries, "error", "ended early"), ["HKSV recording event ended early: " + DELEGATE_LINES.recordingNotAllowed],
-      "one HomeKit stopped allowing writes the line once");
+    assert.deepEqual(endedEarlyLines(stopped.logEntries), [[ "info", "HKSV: stopped sending event footage. HomeKit no longer allows this camera to record." ]],
+      "one HomeKit stopped allowing writes the line once, at info");
   });
 });
 
@@ -1546,6 +2746,15 @@ describe("the tier delegate's talkback", () => {
 
 describe("the tier delegate on HAP-NodeJS's own multi-tier camera stack", () => {
 
+  // The recording the real controller settled, with each recorded tier's prebuffer as an identifier and prebuffer pair, which a row compares as plain values, or
+  // null for a controller that records nothing.
+  const settledRecording = (controller: ProtectTierDelegate["controller"]): Nullable<{ prebuffers: [ number, number ][]; served: number; tierIds: number[] }> => {
+
+    const settled = settledTierRecording(controller);
+
+    return settled ? { prebuffers: [...settled.prebuffers], served: settled.served, tierIds: [...settled.tierIds] } : null;
+  };
+
   // The descriptions the real controller takes: three channels of distinct sizes, two, three of one size, and a doorbell's package camera over its one channel.
   const descriptions: { channels: ProtectCameraChannelConfig[]; isPackage: boolean; label: string }[] = [
 
@@ -1636,4 +2845,160 @@ describe("the tier delegate on HAP-NodeJS's own multi-tier camera stack", () => 
     accessory.removeController(delegate.controller);
     abort.abort();
   });
+
+  /* HAP-NodeJS records the tiers its recording option names, reading no mark on a tier, and marks each recorded on every stream of it the delegate is handed. The
+   * accessory here is never published, which leaves the camera out of service, and the row hands the controller a published context itself, as HAP's accessory hands
+   * one at its publish, which brings the camera into service and raises each tier HAP-NodeJS keeps running.
+   */
+  test("the real controller takes the tiers a selection making Medium the best available names, buffers Medium and keeps it running where the timeshift list " +
+    "names it, and hands its stream to the delegate marked recorded", { skip: REAL_TIER_STACK_SKIP }, async () => {
+
+    const { accessory, controller: abort, host } = makeTestCameraHost();
+
+    accessory.addService(new hap.Service.MotionSensor("Real Camera"));
+    host.hints.tierSelection = { available: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"] };
+    host.ufp = makeCameraConfig({ channels: CHANNELS, featureFlags: { hasMic: true }, videoCodec: "h265" });
+    host.videoCodecName = "HEVC";
+
+    const profiles = CHANNELS.map((channel) => ({ channel, name: channel.name, resolution: [ channel.width, channel.height, channel.fps ] as [number, number, number],
+      url: "rtsps://real.test/" + channel.id.toString() }));
+    const delegate = new ProtectTierDelegate(host, { audioFormat: null, probe: null, profiles, resolutions: profiles.map(({ resolution }) => resolution) });
+    const demanded: TierStream[] = [];
+    const started = delegate.tierDemandStarted.bind(delegate);
+    const information = accessory.getService(hap.Service.AccessoryInformation);
+
+    assert.ok(information instanceof hap.Service.AccessoryInformation, "the vacuity guard: the accessory carries its Accessory Information service");
+
+    // Each stream HAP-NodeJS hands the delegate is noted on its way in.
+    delegate.tierDemandStarted = (stream: TierStream): void => {
+
+      demanded.push(stream);
+      started(stream);
+    };
+
+    accessory.configureController(delegate.controller);
+    delegate.controller.handleAccessoryContext({ accessoryInformation: information, accessoryUUID: accessory.UUID, published: true });
+    await settle();
+
+    assert.deepEqual(demanded.map(({ tier: { id, recorded } }) => ({ id, recorded })), [{ id: 1, recorded: true }],
+      "the controller took the option naming Medium buffered, the one tier it keeps running, and hands its stream marked recorded");
+    assert.deepEqual(settledRecording(delegate.controller), { prebuffers: [ [ 1, PROTECT_HKSV_PREBUFFER ], [ 2, 0 ] ], served: 1, tierIds: [ 1, 2 ] },
+      "it records Medium buffered and Low on demand, and serves Medium");
+    assert.equal(expectAt(host.livestreamCalls, 0, "the delegate opened the tier's livestream").channelProfile.channel.name, "Medium",
+      "on the channel named Medium");
+
+    delegate.shutdown();
+    accessory.removeController(delegate.controller);
+    abort.abort();
+  });
+
+  /* HAP-NodeJS's constructor throws a TypeError for a recording option it refuses, which a delegate built here would carry out of the row. The accessory is published
+   * by hand as in the row before, which raises each tier HAP-NodeJS keeps running, each marked recorded as the camera records every tier: none at the catalog's
+   * defaults, and the one the timeshift list names, and not the recorded tiers the list leaves out, where the list names Low alone.
+   */
+  test("the real controller records every tier, buffering the ones the timeshift list names, and keeps running only those, each marked " +
+    "recorded", { skip: REAL_TIER_STACK_SKIP }, async () => {
+
+    const cases: { expected: { id: number; recorded: boolean }[]; label: string; prebuffers: number[]; selection: TierSelection; served: number }[] = [
+
+      { expected: [], label: "the catalog's defaults", prebuffers: [ 0, 0, 0 ], selection: { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: null }, served: 0 },
+      { expected: [{ id: 2, recorded: true }], label: "Low alone listed", prebuffers: [ 0, 0, PROTECT_HKSV_PREBUFFER ],
+        selection: { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: ["LOW"] }, served: 2 }
+    ];
+
+    for(const { expected, label, prebuffers, selection, served } of cases) {
+
+      const { accessory, controller: abort, host } = makeTestCameraHost();
+
+      accessory.addService(new hap.Service.MotionSensor("Real Camera"));
+      host.hints.tierSelection = selection;
+      host.ufp = makeCameraConfig({ channels: CHANNELS, featureFlags: { hasMic: true }, videoCodec: "h265" });
+      host.videoCodecName = "HEVC";
+
+      const profiles = CHANNELS.map((channel) => ({ channel, name: channel.name, resolution: [ channel.width, channel.height, channel.fps ] as [number, number, number],
+        url: "rtsps://real.test/" + channel.id.toString() }));
+      const delegate = new ProtectTierDelegate(host, { audioFormat: null, probe: null, profiles, resolutions: profiles.map(({ resolution }) => resolution) });
+      const demanded: TierStream[] = [];
+      const started = delegate.tierDemandStarted.bind(delegate);
+      const information = accessory.getService(hap.Service.AccessoryInformation);
+
+      assert.ok(information instanceof hap.Service.AccessoryInformation, label + ": the vacuity guard: the accessory carries its Accessory Information service");
+
+      // Each stream HAP-NodeJS hands the delegate is noted on its way in.
+      delegate.tierDemandStarted = (stream: TierStream): void => {
+
+        demanded.push(stream);
+        started(stream);
+      };
+
+      accessory.configureController(delegate.controller);
+      delegate.controller.handleAccessoryContext({ accessoryInformation: information, accessoryUUID: accessory.UUID, published: true });
+      // eslint-disable-next-line no-await-in-loop -- Each camera is published in turn.
+      await settle();
+
+      assert.deepEqual(demanded.map(({ tier: { id, recorded } }) => ({ id, recorded })), expected,
+        label + ": the controller keeps running only the tiers the list names, leaving every tier on demand to a recording or a view");
+      assert.deepEqual(settledRecording(delegate.controller), { prebuffers: prebuffers.map((prebuffer, id) => [ id, prebuffer ]), served, tierIds: [ 0, 1, 2 ] },
+        label + ": and it records every tier, buffered where the list names it, serving the best buffered one or the best where none is");
+
+      delegate.shutdown();
+      accessory.removeController(delegate.controller);
+      abort.abort();
+    }
+  });
+
+  /* HAP-NodeJS settles the served tier for itself, the best buffered recorded tier, or the best recorded tier where none is buffered, ranked by the most pixels and
+   * then the higher advertised bitrate in kbps, the earlier advertised tier deciding a tie, and exports it nowhere. HBUP's description answers the served tier it
+   * mirrors, which readiness, the acknowledgment, urgency and the footage problems read, and each case reads both: every selection the timeshift list makes, a pair
+   * of channels of one size whose bitrates differ, and pairs whose bitrates round to one kbps, which HBUP's rank and the advertised order decide alike.
+   */
+  test("the real controller serves the tier HBUP's description names as served, across the selections, an equal-size pair and a kbps-rounding tie",
+    { skip: REAL_TIER_STACK_SKIP }, () => {
+
+      const every = [ "HIGH", "MEDIUM", "LOW" ] as const;
+      const pair = (high: { bitrate: number; id: number }, medium: { bitrate: number; id: number }): ProtectCameraChannelConfig[] => [
+        { ...makeChannel({ fps: 30, height: 720, id: high.id, name: "High", width: 1280 }), bitrate: high.bitrate },
+        { ...makeChannel({ fps: 30, height: 720, id: medium.id, name: "Medium", width: 1280 }), bitrate: medium.bitrate } ];
+      const cases: { channels: ProtectCameraChannelConfig[]; label: string; selection: TierSelection; served: number }[] = [
+
+        { channels: CHANNELS, label: "the timeshift option off", selection: { available: every, timeshift: null }, served: 0 },
+        { channels: CHANNELS, label: "an emptied list", selection: { available: every, timeshift: [] }, served: 0 },
+        { channels: CHANNELS, label: "High listed", selection: { available: every, timeshift: ["HIGH"] }, served: 0 },
+        { channels: CHANNELS, label: "Low listed", selection: { available: every, timeshift: ["LOW"] }, served: 2 },
+        { channels: CHANNELS, label: "every quality listed", selection: { available: every, timeshift: every }, served: 0 },
+        { channels: pair({ bitrate: 1500000, id: 0 }, { bitrate: 2000000, id: 1 }), label: "an equal-size pair", selection: { available: every, timeshift: null },
+          served: 1 },
+        { channels: pair({ bitrate: 1500000, id: 0 }, { bitrate: 2000000, id: 1 }), label: "an equal-size pair with the lesser bitrate listed",
+          selection: { available: every, timeshift: ["HIGH"] }, served: 0 },
+        { channels: pair({ bitrate: 1500400, id: 0 }, { bitrate: 1500200, id: 1 }), label: "a pair rounding to one kbps",
+          selection: { available: every, timeshift: null }, served: 0 },
+        { channels: pair({ bitrate: 1500200, id: 0 }, { bitrate: 1500400, id: 1 }), label: "a pair rounding to one kbps, the higher bitrate the higher identifier",
+          selection: { available: every, timeshift: null }, served: 1 },
+        { channels: pair({ bitrate: 1500000, id: 1 }, { bitrate: 1500000, id: 0 }), label: "a pair of one bitrate", selection: { available: every, timeshift: null },
+          served: 0 }
+      ];
+
+      for(const { channels, label, selection, served } of cases) {
+
+        const { accessory, controller: abort, host } = makeTestCameraHost();
+
+        accessory.addService(new hap.Service.MotionSensor("Real Camera"));
+        host.hints.tierSelection = selection;
+        host.ufp = makeCameraConfig({ channels, featureFlags: { hasMic: true }, videoCodec: "h265" });
+        host.videoCodecName = "HEVC";
+
+        const profiles = channels.map((channel) => ({ channel, name: channel.name, resolution: [ channel.width, channel.height, channel.fps ] as [number, number, number],
+          url: "rtsps://real.test/" + channel.id.toString() }));
+        const delegate = new ProtectTierDelegate(host, { audioFormat: null, probe: null, profiles, resolutions: profiles.map(({ resolution }) => resolution) });
+        const description = describeTierSensor({ channels, hap, parentChannels: null, selection, uuid: "00000000-0000-4000-8000-000000000001" });
+        const settled = settledRecording(delegate.controller);
+
+        assert.equal(description.servedTierId, served, label + ": HBUP's description serves the tier the row names");
+        assert.equal(settled?.served, served, label + ": and HAP-NodeJS serves the same tier");
+        assert.deepEqual(settled.tierIds, description.tiers?.map(({ id }) => id), label + ": recording every tier the description names");
+
+        delegate.shutdown();
+        abort.abort();
+      }
+    });
 });

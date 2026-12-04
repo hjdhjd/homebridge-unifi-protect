@@ -27,6 +27,11 @@ export interface LivestreamHostOptions {
   // reads. The RTSP-debug adapter never serves such a camera.
   audio?: LivestreamAudioCodec;
 
+  // Whether the request draws on the timeshift buffer's stream: the buffer's own start and a buffer-backed live view. The RTSP-debug option
+  // (Debug.Video.Timeshift.UseRtsp) can serve only these from the camera's RTSP stream, and every other request, a snapshot's among them, reaches the pooled
+  // livestream. It stays with the camera and never reaches the pool.
+  bufferBacked?: boolean;
+
   // Discard any still-queued, undelivered segments the instant this subscription is disposed, rather than draining them first, so a restart never feeds the
   // freshly-committed buffer stale bytes from the replaced subscription. Forwarded to the pooled Camera.livestream(); the RTSP-debug adapter ignores it by construction,
   // since its own FFmpeg-fed subscription has no pooled queue to discard.
@@ -73,7 +78,7 @@ export interface ProtectCameraHost extends ProtectDeviceContext {
   // offline rather than one this controller no longer adopts.
   readonly isOnline: boolean;
 
-  // Opens the pooled fMP4 livestream subscription for a channel profile (the live path and the HKSV timeshift buffer both draw from this).
+  // Opens the pooled fMP4 livestream subscription for a channel profile (the live path, the HKSV timeshift buffer and a snapshot's short livestream draw from this).
   livestream(channelProfile: ChannelProfile, opts?: LivestreamHostOptions): LivestreamSubscription;
 
   // The bare device MAC for topic addressing - the immutable identity the narrowed live-state projection (ufp) below no longer carries. The MQTT snapshot topic scopes
@@ -92,7 +97,7 @@ export interface ProtectCameraHost extends ProtectDeviceContext {
   // source state reads it apart from the controller's verdict.
   readonly recordAvailable: boolean;
 
-  // Resolves the best-fit channel profile for a requested live/snapshot resolution, under the posture and the pixel cap the caller names.
+  // Resolves the best-fit RTSP-enabled channel profile for a direct-RTSP live view's requested resolution, under the posture and the pixel cap the caller names.
   selectChannel(width: number, height: number, options: SelectChannelOptions): Nullable<ChannelProfile>;
 
   // Resolves the channel profile that populates the standing timeshift buffer feeding HomeKit Secure Video, buffer-backed live views, and snapshots.

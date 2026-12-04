@@ -606,7 +606,7 @@ export class ProtectRecordingDelegate implements CameraRecordingDelegate {
     // starved, so we say nothing.
     if(ffmpegTimedOut && (this.session.lastInputAt !== null) && ((this.clock.now() - this.session.lastInputAt) < HKSV_TIMEOUT)) {
 
-      this.log.warn("HomeKit Secure Video event recording ended because video processing stalled while the camera was still streaming.");
+      this.log.warn(DELEGATE_LINES.recordingEndedEarly, "Processing the video stalled while the camera was still streaming.", "");
     }
 
     if(this.ffmpegStream) {
@@ -661,69 +661,71 @@ export class ProtectRecordingDelegate implements CameraRecordingDelegate {
       }
     }
 
-    // Let's describe why HomeKit ended the recording. Each reason HomeKit defines for ending a recording early has its own sentence, and the default covers any reason
-    // we don't recognize, so the early-end line below always says why.
-    let reasonDescription;
+    // Let's describe why HomeKit ended the recording, and how loudly. Each reason HomeKit defines for ending a recording early has its own sentence, which closes the
+    // ended-early line, and the default covers any reason we don't recognize, which means that line always says why. HomeKit being busy is worth a warning. A request
+    // HomeKit canceled, or one that ran slow or timed out, happens in the ordinary course and is told at info. The rest point at a fault and are told at error. HomeKit
+    // no longer allowing the camera to record, as the Home app turning the camera off does, is told at info in a line of its own.
+    let ended: { level: "error" | "info" | "warn"; reason: Nullable<string> };
 
     switch(reason) {
 
       case HDSProtocolSpecificErrorReason.NOT_ALLOWED:
 
-        reasonDescription = DELEGATE_LINES.recordingNotAllowed;
+        ended = { level: "info", reason: null };
 
         break;
 
       case HDSProtocolSpecificErrorReason.BUSY:
 
-        reasonDescription = "HomeKit reported that it was busy.";
+        ended = { level: "warn", reason: "HomeKit reported that it was busy." };
 
         break;
 
       case HDSProtocolSpecificErrorReason.CANCELLED:
 
-        reasonDescription = "HomeKit canceled the request.";
+        ended = { level: "info", reason: "HomeKit canceled the request." };
 
         break;
 
       case HDSProtocolSpecificErrorReason.UNSUPPORTED:
 
-        reasonDescription = "HomeKit reported that the recording request is unsupported.";
+        ended = { level: "error", reason: "HomeKit reported that the recording request is unsupported." };
 
         break;
 
       case HDSProtocolSpecificErrorReason.UNEXPECTED_FAILURE:
 
-        reasonDescription = "the request was slow to respond. This error can be safely ignored - it will occur occasionally.";
+        ended = { level: "info", reason: "The request was slow to respond." };
 
         break;
 
       case HDSProtocolSpecificErrorReason.TIMEOUT:
 
-        reasonDescription = "the request timed out. This error can be safely ignored - it will occur occasionally.";
+        ended = { level: "info", reason: DELEGATE_LINES.recordingTimedOut };
 
         break;
 
       case HDSProtocolSpecificErrorReason.BAD_DATA:
 
-        reasonDescription = "HomeKit could not use the recording data it received.";
+        ended = { level: "error", reason: "HomeKit could not use the event footage it received." };
 
         break;
 
       case HDSProtocolSpecificErrorReason.PROTOCOL_ERROR:
 
-        reasonDescription = "HomeKit reported a protocol error in the recording stream.";
+        ended = { level: "error", reason: "HomeKit reported a protocol error in the recording stream." };
 
         break;
 
       case HDSProtocolSpecificErrorReason.INVALID_CONFIGURATION:
 
-        reasonDescription = "HomeKit reported that the camera's recording configuration is invalid.";
+        ended = { level: "error", reason: "HomeKit reported that the camera's recording configuration is invalid." };
 
         break;
 
       default:
 
-        reasonDescription = "HomeKit did not report a reason we recognize.";
+        ended = { level: "error", reason: DELEGATE_LINES.recordingEndedUnrecognized };
 
         break;
     }
@@ -745,7 +747,13 @@ export class ProtectRecordingDelegate implements CameraRecordingDelegate {
         ", pacing delay: " + Math.round(this.session.lastPacingDelay).toString() +
         "/" + Math.round(this.session.maxPacingDelay).toString() + "ms last/peak" + this.reserveTelemetry() + ")" : "";
 
-      this.log.error(DELEGATE_LINES.recordingEndedEarly, reasonDescription, telemetry);
+      if(ended.reason === null) {
+
+        this.log[ended.level](DELEGATE_LINES.recordingNotAllowed, telemetry);
+      } else {
+
+        this.log[ended.level](DELEGATE_LINES.recordingEndedEarly, ended.reason, telemetry);
+      }
 
       // Dump FFmpeg's stderr output for post-mortem analysis. This is gated behind the telemetry feature flag to avoid log noise for normal users.
       if(this.protectCamera.hasFeature("Debug.Video.HKSV.Telemetry") && ffmpegStderrLog.length) {

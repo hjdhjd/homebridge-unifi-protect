@@ -36,6 +36,14 @@ HomeKit Secure Video has been a feature in HomeKit since the launch of iOS 13. I
   * It's important to note: **HomeKit decides how long each event will be, by default**. In practice, I've seen events as long 5 or 10 minutes in high-traffic areas. HomeKit continues to record an event for as long as it thinks there's some motion of interest to the user.
   * If you place a camera in a very high traffic area, say a kitchen or a family room, and enable HKSV, you're likely going to get long motion events captured in HomeKit. It's not a bug, it's the way HomeKit Secure Video is designed. 😄
 
+#### Timeshifting
+
+A camera that streams natively streams on demand by default. HBUP starts its channels only when HomeKit records an event or someone opens a liveview. HBUP responds very quickly on demand, and each channel you timeshift adds load on your Protect controller.
+
+`Video.Stream.Timeshift` keeps the channels you choose streaming all the time, for footage from before an event and faster live views. HomeKit decides how much of that footage it keeps, and for many setups the difference is small.
+
+You'll know a camera is timeshifting by the 🎞️ at the start of its HKSV line in the Homebridge log when HBUP starts.
+
 #### Third-Party Cameras and UniFi Access
 
 Third-party cameras connected to Protect via ONVIF get HKSV the same way every other camera does: HKSV follows whether Protect exposes a motion sensor for a camera, since HomeKit Secure Video records on that camera's motion events. Recent Protect releases expose one for third-party cameras whose ONVIF profile exposes motion detection, so those cameras get a motion sensor and full HKSV support, no AI Port required. Pairing a third-party camera with a UniFi AI Port adds smart motion detection on top of that. If Protect starts exposing a motion sensor for a camera while HBUP is running, the camera gains HKSV support without a restart. If Protect stops exposing it, HBUP logs a warning and the camera keeps its motion sensor and HKSV support until HBUP restarts.
