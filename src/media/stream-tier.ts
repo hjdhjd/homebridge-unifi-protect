@@ -33,6 +33,7 @@ import { exhaustiveGuard, isPackageCameraContext, packageCameraId } from "../typ
 import { logLivestreamIterationError, selfHealLivestream } from "./livestream.ts";
 import type { AdvertisedStreams } from "../devices/cameras/camera.ts";
 import type { ChannelProfile } from "./resolution.ts";
+import type { LivestreamAudioCodec } from "unifi-protect";
 import type { LivestreamSubscription } from "./livestream.ts";
 import type { ProtectCameraHost } from "./camera-host.ts";
 import { ProtectSnapshot } from "./snapshot.ts";
@@ -383,7 +384,7 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
     const best = this.#tiers[0];
     const channelProfile = best ? this.#profiles.get(best.id) : undefined;
 
-    return channelProfile ? { channelProfile, options: { audio: this.#hasAudio ? "opus" : undefined, discardOnDispose: true } } : null;
+    return channelProfile ? { channelProfile, options: { audio: this.#requestedAudio, discardOnDispose: true } } : null;
   }
 
   /* Restate the camera's source to the stack, from what the camera and its controller read at the call. The source reads the camera's state, its adoption by this
@@ -505,11 +506,11 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
     return startTalkback({ controller, host: this.#host });
   }
 
-  /* Start a tier's stream as the stack asks for it: the livestream of the tier's channel, with Opus audio where the camera has a microphone and audio is on, written to
-   * the stack segment by segment as it arrives. The subscription is registered on the stream, which the stack releases where the demand ends, and the start returns
-   * at once while the stack waits on its first keyframe. A livestream that ends in an error fails the tier with its reason, which the stack asks for again, and a give-up
-   * of the recovery policy heals the camera as the standing buffer would. A tier with no channel behind it is said at error here, since the stack's own telling of the
-   * failed stream is written at debug.
+  /* Start a tier's stream as the stack asks for it: the livestream of the tier's channel, written to the stack segment by segment as it arrives. A camera with sound
+   * asks Protect for Opus, which Protect transcodes from a third-party camera's own sound. The subscription is registered on the stream, which the stack releases where
+   * the demand ends, and the start returns at once while the stack waits on its first keyframe. A livestream that ends in an error fails the tier with its reason, which
+   * the stack asks for again, and a give-up of the recovery policy heals the camera as the standing buffer would. A tier with no channel behind it is said at error here,
+   * since the stack's own telling of the failed stream is written at debug.
    */
   public tierDemandStarted(stream: TierStream): void {
 
@@ -525,7 +526,7 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
 
     const demand: TierDemand = { ended: false, refused: false };
     const tierId = stream.tier.id;
-    const subscription = stream.use(this.#host.livestream(profile, { audio: this.#hasAudio ? "opus" : undefined, discardOnDispose: true,
+    const subscription = stream.use(this.#host.livestream(profile, { audio: this.#requestedAudio, discardOnDispose: true,
       urgency: (): number => this.#urgency(tierId) }));
 
     this.#demands.set(tierId, demand);
@@ -926,11 +927,20 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
     }
   }
 
-  // Whether the tier streams carry sound: the camera has a microphone and audio is on for it. Without it, a tier's stream carries no Opus track, which the stack reads as
-  // a tier without sound.
+  // Whether the tier streams carry sound: the camera has a microphone and audio is on for it, and a third-party camera has Protect sending its audio as well. Without
+  // it, a tier's stream carries no Opus track, which the stack reads as a tier without sound.
   get #hasAudio(): boolean {
 
-    return this.#host.ufp.featureFlags.hasMic && this.#host.hasFeature("Audio");
+    const { featureFlags, isThirdPartyCamera, thirdPartyCameraInfo } = this.#host.ufp;
+
+    return featureFlags.hasMic && this.#host.hasFeature("Audio") && (!isThirdPartyCamera || (thirdPartyCameraInfo.enableRtspAudio !== false));
+  }
+
+  // The audio codec a tier's livestream asks Protect for, which a snapshot's livestream asks alike, sharing the tier's pooled session: Opus wherever the camera has
+  // sound, which Protect transcodes from a third-party camera's own sound.
+  get #requestedAudio(): LivestreamAudioCodec | undefined {
+
+    return this.#hasAudio ? "opus" : undefined;
   }
 
   /* A tier's livestream urgency: the active tolerance while a view or a recording uses the tier, a view from away using every running tier and a recording the served

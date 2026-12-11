@@ -17,6 +17,7 @@ import type { ControllableLivestreamDouble, TestCameraHost } from "./testing.hel
 import { DELEGATE_LINES, recordingLength } from "./stream-delegate.ts";
 import { PROTECT_HKSV_PREBUFFER, PROTECT_KEYFRAME_STALE_AGE, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS,
   PROTECT_TIER_REFUSAL_RESET_MS } from "../settings.ts";
+import type { ProtectCameraChannelConfig, Segment } from "unifi-protect";
 import { ProtectTierDelegate, TIER_LINES, TierSnapshotUnavailableError } from "./stream-tier.ts";
 import { REAL_TIER_STACK_SKIP, TestTierStream, cameraControllerOptions, hap, makeTierHost, settledTierRecording, talkbackPacket } from "../testing.helpers.ts";
 import { TIER_RECORDER_CHANNEL, describeTierSensor } from "./stream-tier-policy.ts";
@@ -28,7 +29,6 @@ import { makeControllableLivestreamDouble, makeKeyframeFragment, makeMediaSegmen
 import type { AdvertisedStreams } from "../devices/cameras/camera.ts";
 import { HDSProtocolSpecificErrorReason } from "homebridge-plugin-utils";
 import type { Nullable } from "homebridge-plugin-utils";
-import type { ProtectCameraChannelConfig } from "unifi-protect";
 import { ProtectLivestreamUnavailableError } from "unifi-protect";
 import { ProtectReservedNames } from "../types.ts";
 import type { TestProtectNvr } from "../nvr/testing.helpers.ts";
@@ -89,10 +89,11 @@ afterEach(() => {
 // The stand-in host and a camera host over it, with the motion sensor the stack needs, an HEVC record with a microphone, and audio on. A row that asks for it stands
 // an occupancy sensor beside the motion sensor, and a row that asks for two-way audio stands the hint a camera with a speaker derives, with the direct option's hint
 // beside it where the row asks for that. A row that makes a stream-quality selection of its own stands it in place of the catalog's default one, and a row that
-// stands channels of its own has the camera carry and derive them in place of the invented ones.
-function makeHost(options: { channels?: ProtectCameraChannelConfig[]; features?: string[]; isDark?: boolean; isPackage?: boolean; motionSensor?: boolean;
-  occupancySensor?: boolean; selection?: TierSelection; twoWay?: "direct" | "relayed"; userOptions?: string[]; } = {}): Omit<BuiltDelegate, "control" | "delegate"> &
-  { derived: AdvertisedStreams } {
+// stands channels of its own has the camera carry and derive them in place of the invented ones. A row about a third-party camera stands the controller's record of
+// one, with a microphone where it asks for one.
+function makeHost(options: { channels?: ProtectCameraChannelConfig[]; features?: string[]; isDark?: boolean; isPackage?: boolean; microphone?: boolean;
+  motionSensor?: boolean; occupancySensor?: boolean; selection?: TierSelection; thirdParty?: { enableRtspAudio: Nullable<boolean> }; twoWay?: "direct" | "relayed";
+  userOptions?: string[]; } = {}): Omit<BuiltDelegate, "control" | "delegate"> & { derived: AdvertisedStreams } {
 
   const tier = makeTierHost();
   const { accessory, clock, controller: abort, host, logEntries, nvr } = makeTestCameraHost({ api: tier.api, userOptions: options.userOptions });
@@ -119,7 +120,8 @@ function makeHost(options: { channels?: ProtectCameraChannelConfig[]; features?:
   host.hints.twoWayAudio = options.twoWay !== undefined;
   host.hints.twoWayAudioDirect = options.twoWay === "direct";
   host.hints.tierSelection = options.selection ?? host.hints.tierSelection;
-  host.ufp = { ...makeCameraConfig({ channels, featureFlags: { hasMic: true }, videoCodec: "h265" }), isDark: options.isDark ?? false };
+  host.ufp = { ...makeCameraConfig({ channels, featureFlags: { hasMic: options.microphone ?? true }, isThirdPartyCamera: options.thirdParty !== undefined,
+    thirdPartyCameraInfo: options.thirdParty, videoCodec: "h265" }), isDark: options.isDark ?? false };
   host.videoCodecName = "HEVC";
 
   const profiles = channels.map((channel) => ({ channel, name: channel.name, resolution: [ channel.width, channel.height, channel.fps ] as [number, number, number],
@@ -1043,6 +1045,79 @@ describe("the tier delegate's demands", () => {
       assert.deepEqual([ 0, 1 ].map((index) => expectAt(lowServed.host.livestreamCalls, index).opts?.urgency?.()), [ PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS,
         PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS ], "a recording uses the served Low, High recorded beside it staying idle");
     });
+});
+
+/* A third-party camera asks Protect for Opus wherever it has sound to send, exactly as a Ubiquiti camera does, and Protect transcodes the camera's own sound for
+ * it. Each row here reads what a camera's demands and its snapshot ask Protect for, what the stack was written and what the delegate told. Every row runs over the
+ * platform double's codec support stub, which carries no encoder lookup at all, so a third-party camera's sound reading an encoder of the host's FFmpeg would throw.
+ */
+describe("the tier delegate on a third-party camera", () => {
+
+  // The invented init a camera's stream opens with.
+  const INIT: Extract<Segment, { type: "init" }> = { codec: "h265", data: Buffer.from("invented-init"), description: { tracks: [] }, type: "init" };
+
+  // A third-party camera's delegate, with Protect sending its audio unless the row says otherwise.
+  function buildThirdParty(options: Parameters<typeof makeHost>[0] = {}): BuiltDelegate {
+
+    return buildDelegate({ thirdParty: { enableRtspAudio: true }, ...options });
+  }
+
+  // The lines a delegate wrote at warn.
+  function warnings(entries: readonly TestLogEntry[]): string[] {
+
+    return entries.filter(({ level }) => level === "warn").map((entry) => formatLogEntry(entry));
+  }
+
+  test("a third-party camera with sound asks Protect for Opus for its demands and its snapshot alike, as a Ubiquiti camera does, and its stream is written as it " +
+    "arrives", async () => {
+
+    const targets = [ buildDelegate(), buildThirdParty(), buildThirdParty({ thirdParty: { enableRtspAudio: null } }) ];
+
+    for(const target of targets) {
+
+      const { feed, stream } = demandWithFeed(target, 0);
+
+      assert.equal(expectAt(target.host.livestreamCalls, 0).opts?.audio, "opus", "the demand asks for Opus");
+      assert.equal(target.delegate.snapshotLivestream()?.options.audio, "opus", "and so does the snapshot, which shares the demand's session");
+
+      feed.push(INIT);
+      // eslint-disable-next-line no-await-in-loop -- Each case is read to its end before the next.
+      await settle();
+
+      assert.deepEqual(stream.events, [{ data: INIT.data, kind: "write" }], "the stream is written as it arrives");
+      assert.deepEqual(warnings(target.logEntries), [], "and nothing is warned");
+    }
+  });
+
+  test("a third-party camera with Protect's audio off, audio off or no microphone asks Protect for no audio and warns nothing", () => {
+
+    const cases: Parameters<typeof makeHost>[0][] = [ { thirdParty: { enableRtspAudio: false } }, { features: [] }, { microphone: false } ];
+
+    for(const options of cases) {
+
+      const target = buildThirdParty(options);
+
+      demandWithFeed(target, 0);
+
+      assert.equal(expectAt(target.host.livestreamCalls, 0).opts?.audio, undefined, "the demand asks for no audio");
+      assert.equal(target.delegate.snapshotLivestream()?.options.audio, undefined, "and neither does the snapshot");
+      assert.deepEqual(warnings(target.logEntries), [], "and nothing is warned");
+    }
+  });
+
+  test("a live view tells a third-party camera without audio, and nothing where it has sound", () => {
+
+    const withSound = buildThirdParty();
+    const muted = buildThirdParty({ thirdParty: { enableRtspAudio: false } });
+
+    for(const target of [ withSound, muted ]) {
+
+      target.control.startLiveView({ sessionIdentifier: "home-view", tierId: 0, where: "home" });
+    }
+
+    assert.equal(logCount(withSound.logEntries, "info", DELEGATE_LINES.audioDisabled), 0, "a camera with sound has audio");
+    assert.equal(logCount(muted.logEntries, "info", DELEGATE_LINES.audioDisabled), 1, "and a camera whose audio Protect sends none of has none");
+  });
 });
 
 describe("the tier delegate's snapshots and keyframes", () => {

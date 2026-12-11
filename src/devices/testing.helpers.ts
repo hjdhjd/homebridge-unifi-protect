@@ -60,15 +60,18 @@ export interface TestCameraFeatureFlags {
  *                  sets isDoorbell, a package test adds hasPackageCamera, an eligibility test sets hasMotionDetection false); chimeDuration / enableNfc / isDark /
  *                  lcdMessage: the doorbell-adjacent fields its configure paths read; id / mac / name: optional identity overrides; isThirdPartyCamera: whether the
  *                  camera is a third-party camera (default false, the first-party camera every other suite assumes); smartDetectSettings: the controller-side
- *                  smart-detection settings, whose enabled-type lists default to mirroring the advertised capability (see below); videoCodec: the codec string
- *                  (default "h264"), overridable to "av1" so the playlist filter's codec exclusion can be exercised.
+ *                  smart-detection settings, whose enabled-type lists default to mirroring the advertised capability (see below); thirdPartyCameraInfo: the
+ *                  controller's record of a third-party camera, carrying whether Protect sends the camera's audio, which a third-party camera's sound on the
+ *                  multi-tier camera stack reads (omitted, the record carries none); videoCodec: the codec string (default "h264"), overridable to "av1" so the
+ *                  playlist filter's codec exclusion can be exercised.
  *
  * @returns a camera config record the construction path reads as real.
  */
 export function makeCameraConfig(options: { accessDeviceMetadata?: { featureFlags: { supportUnlock: boolean } }; channels: ProtectCameraChannelConfig[];
   chimeDuration?: number; enableNfc?: boolean; featureFlags?: Partial<TestCameraFeatureFlags>; id?: string; isDark?: boolean; isThirdPartyCamera?: boolean;
   lcdMessage?: { duration?: number; resetAt?: Nullable<number>; text?: string; type?: string }; mac?: string; name?: string;
-  smartDetectSettings?: { audioTypes?: string[]; enableTamperDetection?: boolean; objectTypes?: string[] }; videoCodec?: string; }): ProtectCameraConfig {
+  smartDetectSettings?: { audioTypes?: string[]; enableTamperDetection?: boolean; objectTypes?: string[] };
+  thirdPartyCameraInfo?: { enableRtspAudio: Nullable<boolean> }; videoCodec?: string; }): ProtectCameraConfig {
 
   const name = options.name ?? "Test Camera";
 
@@ -132,7 +135,8 @@ export function makeCameraConfig(options: { accessDeviceMetadata?: { featureFlag
     state: "CONNECTED",
     videoCodec: options.videoCodec ?? "h264",
     ...(options.accessDeviceMetadata !== undefined ? { accessDeviceMetadata: options.accessDeviceMetadata } : {}),
-    ...(options.lcdMessage !== undefined ? { lcdMessage: options.lcdMessage } : {})
+    ...(options.lcdMessage !== undefined ? { lcdMessage: options.lcdMessage } : {}),
+    ...(options.thirdPartyCameraInfo !== undefined ? { thirdPartyCameraInfo: options.thirdPartyCameraInfo } : {})
   };
 
   return populated as unknown as ProtectCameraConfig;
