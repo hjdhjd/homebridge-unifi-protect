@@ -1356,9 +1356,9 @@ describe("timeshift buffer behavior", () => {
   });
 
   // Target (bb): reboot does NOT fire on the recovery give-up's negatives. attempts below the threshold takes the first early return; the second early-return guard's
-  // disjuncts - self-healing disabled, the camera unreachable, and the nvr shutting down - each independently suppress the reboot. Each leaves rebootCalls empty.
-  // (The reboot().catch rejection path is exercised separately below, by the test that sets rebootError.)
-  test("selfHeal does not reboot below the threshold, with self-healing off, when unreachable, or while shutting down", async () => {
+  // disjuncts - self-healing disabled, a third-party camera, the camera unreachable, and the nvr shutting down - each independently suppress the reboot. Each leaves
+  // rebootCalls empty. (The reboot().catch rejection path is exercised separately below, by the test that sets rebootError.)
+  test("selfHeal does not reboot below the threshold, with self-healing off, on a third-party camera, when unreachable, or while shutting down", async () => {
 
     const belowThreshold = await buildStartedTimeshift();
 
@@ -1379,6 +1379,18 @@ describe("timeshift buffer behavior", () => {
     await settle();
 
     assert.equal(featureOff.host.rebootCalls.length, 0, "no reboot when self-healing is disabled");
+
+    // The controller cannot reboot a third-party camera, and its give-up reboots nothing with every other condition met.
+    const thirdParty = await buildStartedTimeshift();
+
+    thirdParty.host.hasFeature = (option: string): boolean => option === "Device.SelfHealing";
+    thirdParty.host.isReachable = true;
+    thirdParty.host.ufp = { ...thirdParty.host.ufp, isThirdPartyCamera: true };
+    thirdParty.double.throwError(new ProtectLivestreamUnavailableError("the livestream gave up", { attempts: 10, phase: "recovering" }));
+
+    await settle();
+
+    assert.equal(thirdParty.host.rebootCalls.length, 0, "no reboot for a third-party camera");
 
     const unreachable = await buildStartedTimeshift();
 

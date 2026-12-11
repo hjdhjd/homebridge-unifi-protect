@@ -293,17 +293,18 @@ export function logLivestreamIterationError(options: { error: unknown; log: Home
  * Reboot a wedged camera to recover its livestream, the consumer half of the recovery policy's self-heal. The recovery policy gives up - and the iterator throws
  * ProtectLivestreamUnavailableError carrying the attempt count - only after LIVE_SELF_HEAL_THRESHOLD consecutive failed reconnects on a reachable controller (a
  * drowning controller waits indefinitely without ever giving up, so this is never reached for an overloaded controller). When that give-up arrives, self-healing is
- * enabled, the camera is reachable, and we are not tearing the controller down ourselves, we reboot the camera to reset its livestream endpoint. The consumer
- * re-establishes its stream once the camera comes back online, so there is nothing to resubscribe here. The reboot is naturally rate-limited: each successful
- * re-establish resets the pool's attempt counter to zero, so a flapping camera cannot reboot in a tight loop. Every consumer that owns a stream it holds open reads
- * this one rule, and a camera heals the same way whichever of its streams gave up.
+ * enabled, the camera is reachable, and we are not tearing the controller down ourselves, we reboot the camera to reset its livestream endpoint. A third-party
+ * camera is never rebooted...the controller has no way to restart one and refuses the request. The consumer re-establishes its stream once the camera comes back
+ * online, so there is nothing to resubscribe here. The reboot is naturally rate-limited: each successful re-establish resets the pool's attempt counter to zero, so a
+ * flapping camera cannot reboot in a tight loop. Every consumer that owns a stream it holds open reads this one rule, and a camera heals the same way whichever of
+ * its streams gave up.
  *
  * @param options       - Self-heal inputs.
  * @param options.error - The error the livestream iterator ended with.
  * @param options.host  - The camera whose livestream ended.
  * @param options.log   - The logger to write to.
  */
-export function selfHealLivestream(options: { error: unknown; host: Pick<ProtectCameraHost, "hasFeature" | "isReachable" | "nvr" | "reboot">;
+export function selfHealLivestream(options: { error: unknown; host: Pick<ProtectCameraHost, "hasFeature" | "isReachable" | "nvr" | "reboot" | "ufp">;
   log: HomebridgePluginLogging; }): void {
 
   const { error, host, log } = options;
@@ -313,7 +314,7 @@ export function selfHealLivestream(options: { error: unknown; host: Pick<Protect
     return;
   }
 
-  if(!host.hasFeature("Device.SelfHealing") || !host.isReachable || (host.nvr.phase === "shuttingDown")) {
+  if(!host.hasFeature("Device.SelfHealing") || host.ufp.isThirdPartyCamera || !host.isReachable || (host.nvr.phase === "shuttingDown")) {
 
     return;
   }
