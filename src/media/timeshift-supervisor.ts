@@ -3,11 +3,11 @@
  * timeshift-supervisor.ts: UniFi Protect timeshift buffer supervisor - the lifecycle authority for a camera's standing timeshift buffer.
  */
 import { CoalescingTask, HbpuAbortError, formatBps, formatErrorMessage } from "homebridge-plugin-utils";
-import { DELEGATE_LINES, RECORDING_AUDIO_STAND_IN, describeAudioFormat, readRecordingPause, recordingAdvertisementOf, recordingPauseCause,
-  writeRecordingPause } from "./stream-delegate.ts";
 import { HARDWARE_TRANSCODE_MARKER, PROTECT_TIMESHIFT_BUFFER_MAXDURATION } from "../settings.ts";
 import type { HomebridgePluginLogging, Nullable } from "homebridge-plugin-utils";
 import type { LivestreamAudioFormat, LivestreamVideoFormat, RecordingPause } from "./stream-delegate.ts";
+import { RECORDING_AUDIO_STAND_IN, describeAudioFormat, readRecordingPause, recordingAdvertisementOf, recordingPauseCause,
+  writeRecordingPause } from "./stream-delegate.ts";
 import type { CameraRecordingConfiguration } from "homebridge";
 import type { ChannelProfile } from "./resolution.ts";
 import type { LivestreamSubscription } from "./livestream.ts";
@@ -15,6 +15,10 @@ import type { ProtectCameraHost } from "./camera-host.ts";
 import { ProtectTimeshiftBuffer } from "./timeshift.ts";
 import { formatResolution } from "./resolution.ts";
 import { quietOnFailed } from "./snapshot.ts";
+
+// The acknowledgment of HomeKit Secure Video recording: the hardware encoder's marker where it encodes the event footage, the channel's name, the codec label, and the
+// size and bitrate HomeKit selected for the event footage.
+const RECORDING_ACKNOWLEDGED = "HKSV: %s%s [%s], event footage at %s, %s.";
 
 // The recording demand the HKSV recording delegate pushes into the supervisor: the recording configuration HomeKit has selected (undefined when HomeKit cannot
 // produce one, which the reconciler treats as "desired state is stopped") and whether HomeKit wants recording active.
@@ -456,7 +460,7 @@ export class ProtectTimeshiftSupervisor {
     if(acknowledgeConfig && this.demand.isRecording && !this.hasAcknowledgedRecording) {
 
       this.hasAcknowledgedRecording = true;
-      this.log.info(DELEGATE_LINES.recordingAcknowledged,
+      this.log.info(RECORDING_ACKNOWLEDGED,
         this.protectCamera.stream?.ffmpegOptions.hardwareEncodes("record") ? HARDWARE_TRANSCODE_MARKER + " " : "",
         desiredRtspEntry.name, this.protectCamera.videoCodecName, formatResolution(acknowledgeConfig.videoCodec.resolution),
         formatBps(acknowledgeConfig.videoCodec.parameters.bitRate * 1000));

@@ -197,10 +197,6 @@ export const DELEGATE_LINES = {
   // A live view starting on a camera whose audio is off or that has no microphone.
   audioDisabled: "Audio support disabled.",
 
-  // The acknowledgment of HomeKit Secure Video recording: the marker that leads it where one applies, the hardware encoder's or a timeshifted recorded channel's, the
-  // channel's name, the codec label, and the size and bitrate of the event footage.
-  recordingAcknowledged: "HKSV: %s%s [%s], event footage at %s, %s.",
-
   // HomeKit turning recording off for the camera.
   recordingDisabled: "HKSV: HomeKit turned off event recording for this camera.",
 

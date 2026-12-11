@@ -6,7 +6,7 @@
  * recording MQTT client, the NVR config builder, and the family builder that assembles a whole accessory set. The NVR double mirrors the surfaces production reaches
  * for through its owner - the Homebridge API and accessory persistence, the managed-device registry - and embeds the controller's companions as the REAL production
  * objects rather than stubs of them: the ProtectEventDispatch behind its events member, the DiagnosticsHealthBridge behind health, the RemovalStabilityGate behind
- * removals, the DeviceRemovalCascade behind every removal and the shared removal tail, and the RebootScheduler behind reboot. So a routed event, a removal decision and
+ * removals, the DeviceRemovalCascade behind every removal and the shared removal tail, and the RebootScheduler behind reboot. A routed event, a removal decision and
  * the removal it runs, and a reboot attempt alike travel the production path. makeTestNvr is the composition root of the harness: it wires a store, a platform, a
  * dispatch, and the streaming-delegate factory into a controller a real device class can be constructed against end to end, with no FFmpeg, over HBPU's Homebridge
  * API double and the real HAP the root harness loads. A row that runs the real controller root itself builds it over the same double's platform through
@@ -559,7 +559,7 @@ export function makeNvrConfig(options: { doorbellSettings?: ProtectNvrConfig["do
  *                  RTSP debug adapter constructs its FFmpeg process through the test double); mqtt: pass true to install the recording MQTT double (the default null
  *                  makes every MQTT wrapper a no-op, matching an unconfigured broker); mqttFactory: the MQTT client factory installed on the platform double's
  *                  mqttFactory interface, the one a real controller root built over the double builds its client through (omitted, a fresh TestMqttClientFactory's
- *                  create, so no suite reaches a real broker); overrideAddress: the controller-level address override for rtspHost-chain tests; recordingProcessFactory:
+ *                  create, and no suite reaches a real broker); overrideAddress: the controller-level address override for rtspHost-chain tests; recordingProcessFactory:
  *                  an optional test recording-process factory installed on the platform double's recordingProcessFactory interface (omitted, a fresh default factory is
  *                  created so the recording delegate constructs its FFmpeg process through the test double); rtpDemuxerFactory: an optional RTP demuxer factory
  *                  installed on the platform double's rtpDemuxerFactory interface, which a row holds to read a two-way live view's demuxer init and drive its demuxer

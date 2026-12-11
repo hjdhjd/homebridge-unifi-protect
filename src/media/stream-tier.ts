@@ -86,6 +86,9 @@ export const TIER_LINES = {
   problemValueRefused: "A motion zone or motion setting for this camera was refused.",
   problemViewFailed: "A remote video streaming session failed.",
 
+  // The acknowledgment of HomeKit Secure Video recording, naming the codec label and every recorded tier, each clip carrying all of them as its video tracks.
+  recordingAcknowledged: "HKSV: event footage in %s from %s.",
+
   // HomeKit's snapshot requests the stack refused, and the reason the line closes on by the refusal's cause.
   snapshotNotAllowed: "streaming is not allowed for this camera right now.",
   snapshotOutOfService: "the camera is unavailable.",
@@ -200,6 +203,9 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
   // Whether the acknowledgment of recording is owed, from recording turning on while the served tier is not ready until it is ready or recording turns off again.
   #recordingAcknowledgmentOwed = false;
 
+  // Every recorded tier as the acknowledgment of recording names it, rendered once since the tiers are fixed for the delegate's life.
+  readonly #recordedFootage: string;
+
   // HomeKit's recording switch at the last operating-mode change, off until a change reads it on.
   #recordingAllowed = false;
 
@@ -210,7 +216,7 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
   // refusal told, which holds a stream the stack refuses at every ask, whichever fragment of the ask it refuses, to one warning in that time at most.
   readonly #refusedTiers = new Set<number>();
 
-  // The served tier, the one HomeKit plays a recording from, and the demand of its stream that has delivered since it started, if one has, which readies the served
+  // The served tier, the one HomeKit plays first, and the demand of its stream that has delivered since it started, if one has, which readies the served
   // tier where it is buffered.
   readonly #servedTier: Nullable<CameraVideoTier>;
   #servedDemand: Nullable<TierDemand> = null;
@@ -275,6 +281,18 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
 
       this.#lesserRecordedTiers = new Set(tiers?.map(({ id }) => id).filter((id) => id !== servedTierId));
       this.#profiles = new Map(derived.profiles.map((profile) => [ profile.channel.id, profile ]));
+
+      /* The acknowledgment of recording lists the recorded tiers in the order HAP-NodeJS writes a clip's video tracks: the served tier's first, then every other in
+       * the recording option's order. Each is told by its channel's size, name and bitrate, led by the film frames where the tier is buffered rather than started on
+       * demand.
+       */
+      this.#recordedFootage = (tiers ?? []).toSorted((a, b) => Number(b.id === servedTierId) - Number(a.id === servedTierId)).flatMap(({ id, onDemand }) => {
+
+        const marker = (onDemand === true) ? "" : (TIMESHIFT_MARKER + " ");
+        const profile = this.#profiles.get(id);
+
+        return profile ? [marker + formatResolution(profile.resolution) + " (" + profile.channel.name + ", " + formatBps(profile.channel.bitrate) + ")"] : [];
+      }).join(", ");
       this.#servedOnDemand = tiers?.find(({ id }) => id === servedTierId)?.onDemand === true;
       this.#servedTier = sensor.tiers.find((tier) => tier.id === servedTierId) ?? null;
       this.#snapshot = new ProtectSnapshot(protectCamera);
@@ -655,21 +673,11 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
     }
   }
 
-  // Acknowledge recording, naming the served tier's channel, the codec, and the size and bitrate HomeKit plays a recording at. The stack encodes nothing, which leaves
-  // the hardware marker's place to the timeshift marker where the served tier is buffered, and empty where it is on demand.
+  // Acknowledge recording, naming the codec and every recorded tier.
   #acknowledgeRecording(): void {
 
     this.#recordingAcknowledgmentOwed = false;
-
-    if(!this.#servedTier) {
-
-      return;
-    }
-
-    const marker = this.#servedOnDemand ? "" : (TIMESHIFT_MARKER + " ");
-
-    this.log.info(DELEGATE_LINES.recordingAcknowledged, marker, this.#profiles.get(this.#servedTier.id)?.name ?? "", this.#host.videoCodecName,
-      formatResolution([ this.#servedTier.width, this.#servedTier.height, this.#servedTier.frameRate ]), formatBps(this.#servedTier.bitrate * 1000));
+    this.log.info(TIER_LINES.recordingAcknowledged, this.#host.videoCodecName, this.#recordedFootage);
   }
 
   /* Read HomeKit's recording switch again at an operating-mode change, hand HomeKit's writes of the status light and night vision to the camera, and have the camera

@@ -217,6 +217,35 @@ describe("a camera on a released host", () => {
       "the HEVC camera writes RTSP, probes, sets each channel preference and stands on the single-tier camera stack");
     assert.deepEqual(outcomes[0], outcomes[1], "exactly as the H.264 camera does");
   });
+
+  // A snapshot's livestream carries no buffer mark, so the RTSP-debug option never serves it: on a channel with RTSP on, a camera on the single-tier camera stack
+  // hands it the controller's pooled livestream and builds no RTSP-debug process, where a request marked bufferBacked on the same channel takes the RTSP-debug feed.
+  test("the RTSP-debug option serves a single-tier camera's buffer-backed requests and never a snapshot's livestream, which the controller's livestream serves",
+    async () => {
+
+      const livestreamProcessFactory = new TestLivestreamProcessFactory();
+      const { camera, projection } = await buildCamera({ codec: "h264", livestreamProcessFactory, production: true, stack: "none",
+        userOptions: ["Enable.Debug.Video.Timeshift.UseRtsp"] });
+      const snapshot = camera.stream?.snapshotLivestream();
+
+      assert.ok(camera.stream instanceof ProtectStreamingDelegate, "the vacuity guard: the camera stands on the single-tier camera stack's delegate");
+      assert.ok(snapshot, "which names a snapshot's livestream");
+      assert.equal(snapshot.channelProfile.channel.isRtspEnabled, true, "on a channel the RTSP-debug feed can dial");
+
+      const processes = livestreamProcessFactory.createCalls.length;
+      const pooled = projection.livestreamCalls.length;
+      const subscription = camera.livestream(snapshot.channelProfile, snapshot.options);
+
+      assert.equal(livestreamProcessFactory.createCalls.length, processes, "the snapshot's livestream builds no RTSP-debug process");
+      assert.equal(projection.livestreamCalls.length, pooled + 1, "and the controller's pooled livestream serves it");
+
+      const buffered = camera.livestream(snapshot.channelProfile, { ...snapshot.options, bufferBacked: true });
+
+      assert.equal(livestreamProcessFactory.createCalls.length, processes + 1, "a request marked bufferBacked on the same channel takes the RTSP-debug feed");
+
+      await subscription[Symbol.asyncDispose]();
+      await buffered[Symbol.asyncDispose]();
+    });
 });
 
 describe("a camera on a host carrying the stack", () => {
@@ -861,35 +890,6 @@ describe("a camera on a host carrying the stack", () => {
 
     await subscription[Symbol.asyncDispose]();
   });
-
-  // A snapshot's livestream carries no buffer mark, so the RTSP-debug option never serves it: on a channel with RTSP on, a camera on the single-tier camera stack
-  // hands it the controller's pooled livestream and builds no RTSP-debug process, where a request marked bufferBacked on the same channel takes the RTSP-debug feed.
-  test("the RTSP-debug option serves a single-tier camera's buffer-backed requests and never a snapshot's livestream, which the controller's livestream serves",
-    async () => {
-
-      const livestreamProcessFactory = new TestLivestreamProcessFactory();
-      const { camera, projection } = await buildCamera({ codec: "h264", livestreamProcessFactory, production: true, stack: "none",
-        userOptions: ["Enable.Debug.Video.Timeshift.UseRtsp"] });
-      const snapshot = camera.stream?.snapshotLivestream();
-
-      assert.ok(camera.stream instanceof ProtectStreamingDelegate, "the vacuity guard: the camera stands on the single-tier camera stack's delegate");
-      assert.ok(snapshot, "which names a snapshot's livestream");
-      assert.equal(snapshot.channelProfile.channel.isRtspEnabled, true, "on a channel the RTSP-debug feed can dial");
-
-      const processes = livestreamProcessFactory.createCalls.length;
-      const pooled = projection.livestreamCalls.length;
-      const subscription = camera.livestream(snapshot.channelProfile, snapshot.options);
-
-      assert.equal(livestreamProcessFactory.createCalls.length, processes, "the snapshot's livestream builds no RTSP-debug process");
-      assert.equal(projection.livestreamCalls.length, pooled + 1, "and the controller's pooled livestream serves it");
-
-      const buffered = camera.livestream(snapshot.channelProfile, { ...snapshot.options, bufferBacked: true });
-
-      assert.equal(livestreamProcessFactory.createCalls.length, processes + 1, "a request marked bufferBacked on the same channel takes the RTSP-debug feed");
-
-      await subscription[Symbol.asyncDispose]();
-      await buffered[Symbol.asyncDispose]();
-    });
 
   /* A camera's removal shuts its delegate down, which states the camera away and ends the recording in flight, and then removes its controller, whose factory reset
    * turns recording off after the shutdown.

@@ -10,7 +10,7 @@
  *   - the channels the camera offers as its tiers, the quality each tier is told as, the ones HomeKit Secure Video records and the ones kept running, from its enabled
  *     channels and the qualities its options make available and timeshift;
  *   - the video sensor the camera describes to HAP-NodeJS, one tier for each channel it offers, the tiers it records, which the recording option names, each buffered
- *     where it is kept running and on demand otherwise, and the one HomeKit plays a recording from, with a doorbell's package camera buffering its channel where its
+ *     where it is kept running and on demand otherwise, and the one HomeKit plays first, with a doorbell's package camera buffering its channel where its
  *     parent buffers a channel it records;
  *   - the state of the camera's source the plugin states to HAP-NodeJS, from what the plugin knows of the camera and its controller;
  *   - the length of a recording HomeKit finished with, read from the event HAP-NodeJS's recorder publishes on its diagnostics channel as the recording ends.
@@ -134,7 +134,7 @@ export function offeredTierChannels(options: { channels: readonly ProtectCameraC
 }
 
 /* A camera's video sensor as the plugin describes it to HAP-NodeJS, the tiers HomeKit Secure Video records as the recording option names them, absent where the
- * sensor offers no tier, and the identifier of the served tier, the one HomeKit plays a recording from, or null where the sensor offers no tier.
+ * sensor offers no tier, and the identifier of the served tier, the one HomeKit plays first, or null where the sensor offers no tier.
  */
 export interface TierSensorDescription {
 

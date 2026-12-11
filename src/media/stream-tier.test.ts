@@ -51,10 +51,15 @@ const CHANNELS: ProtectCameraChannelConfig[] = [
 // records Medium and Low on demand. A row about a camera buffering its served tier stands it in place of the catalog's default selection, which keeps nothing running.
 const TIMESHIFTED: TierSelection = { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: ["HIGH"] };
 
-// The acknowledgment a camera buffering its served High writes, led by the film frames, in the owner's words, and the stretch of it every acknowledgment of
-// recording from High carries, marked or not, which a row counts acknowledgments by.
-const TIMESHIFTED_ACKNOWLEDGMENT = "HKSV: \u{1F39E}\u{FE0F} High [HEVC], event footage at 1920x1080@30fps, 4 Mbps.";
-const HIGH_ACKNOWLEDGED = "High [HEVC], event footage at";
+// The opening every acknowledgment of recording carries, in the owner's words, which a row counts acknowledgments by, and the film frames that lead each buffered
+// tier it names.
+const ACKNOWLEDGED = "HKSV: event footage in HEVC from ";
+const MARK = "\u{1F39E}\u{FE0F} ";
+
+// The acknowledgments a camera writes buffering High alone, and buffering Medium alone with High left out, each naming every recorded tier in the order a clip
+// carries them.
+const TIMESHIFTED_ACKNOWLEDGMENT = ACKNOWLEDGED + MARK + "1920x1080@30fps (High, 4 Mbps), 1280x720@25fps (Medium, 1.5 Mbps), 640x360@15fps (Low, 300 kbps).";
+const MEDIUM_ACKNOWLEDGMENT = ACKNOWLEDGED + MARK + "1280x720@25fps (Medium, 1.5 Mbps), 640x360@15fps (Low, 300 kbps).";
 
 // The owner's wording for the lines told by a cause, written out here rather than read from the delegate's own constants, which makes a wrong word there fail a row.
 const FOOTAGE_UNAVAILABLE = "HKSV: unable to provide event footage. ";
@@ -1174,6 +1179,20 @@ describe("the tier delegate's snapshots and keyframes", () => {
     assert.equal(delegate.keyframeSource, "newest keyframe", "and its label names the keyframe");
   });
 
+  // A keyframe whose size no channel carries takes the served tier's frame rate, which follows the timeshift selection rather than the tiers' rank.
+  test("a keyframe at a size no channel carries is fresh at the served tier's frame rate", () => {
+
+    const keyframe = { age: 500, height: 900, movie: Buffer.from("invented-movie"), width: 1600 };
+    const highServed = buildDelegate();
+    const lowServed = buildDelegate({ selection: { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: ["LOW"] } });
+
+    highServed.control.keyframe = keyframe;
+    lowServed.control.keyframe = keyframe;
+
+    assert.deepEqual(highServed.delegate.latestKeyframe(), { data: Buffer.from("invented-movie"), fps: 30, kind: "fresh" }, "High, served at the defaults");
+    assert.deepEqual(lowServed.delegate.latestKeyframe(), { data: Buffer.from("invented-movie"), fps: 15, kind: "fresh" }, "Low, served where it alone is timeshifted");
+  });
+
   test("a refused snapshot is told once for its reason, at its cause's level, and again only as its cause changes", () => {
 
     const { control, logEntries } = buildDelegate();
@@ -1680,7 +1699,7 @@ describe("the tier delegate's recordings", () => {
       switchRecording(target.control, false);
       switchRecording(target.control, true);
 
-      assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 0, "nothing is acknowledged before the served stream delivers");
+      assert.equal(logCount(target.logEntries, "info", ACKNOWLEDGED), 0, "nothing is acknowledged before the served stream delivers");
 
       const { feed } = demandWithFeed(target, 0);
 
@@ -1688,7 +1707,7 @@ describe("the tier delegate's recordings", () => {
       feed.push(segment());
       await settle();
 
-      assert.deepEqual(lines(target.logEntries, "info", HIGH_ACKNOWLEDGED), [acknowledgment], "the served stream's first segment acknowledges it once");
+      assert.deepEqual(lines(target.logEntries, "info", ACKNOWLEDGED), [acknowledgment], "the served stream's first segment acknowledges it once");
 
       switchRecording(target.control, false);
       switchRecording(target.control, true);
@@ -1701,7 +1720,7 @@ describe("the tier delegate's recordings", () => {
       assert.equal(logCount(target.logEntries, "info", acknowledgment), 2, "and a later segment writes nothing more");
     });
 
-  test("a selection making Medium the best available channel and keeping it running names the channel named Medium in the acknowledgment", async () => {
+  test("a selection making Medium the best available channel and keeping it running names Medium first in the acknowledgment, then Low", async () => {
 
     const target = buildDelegate({ selection: { available: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"] } });
 
@@ -1713,8 +1732,8 @@ describe("the tier delegate's recordings", () => {
     feed.push(segment());
     await settle();
 
-    assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), ["HKSV: \u{1F39E}\u{FE0F} Medium [HEVC], event footage at 1280x720@25fps, 1.5 Mbps."],
-      "the served stream's first segment acknowledges recording from Medium");
+    assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), [MEDIUM_ACKNOWLEDGMENT],
+      "the served stream's first segment acknowledges recording from Medium and Low");
   });
 
   test("a first change that finds recording off writes no line, and recording turning off writes the disable line and clears Motion Detected", () => {
@@ -1745,7 +1764,7 @@ describe("the tier delegate's recordings", () => {
     restoreOperatingMode(target.control, { eventSnapshotsActive: true, homeKitCameraActive: true, periodicSnapshotsActive: true, recordingActive: true,
       recordingAudioActive: true });
 
-    assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 0, "the restore writes nothing itself");
+    assert.equal(logCount(target.logEntries, "info", ACKNOWLEDGED), 0, "the restore writes nothing itself");
 
     const { feed } = demandWithFeed(target, 0);
 
@@ -1753,7 +1772,7 @@ describe("the tier delegate's recordings", () => {
     feed.push(segment());
     await settle();
 
-    assert.deepEqual(lines(target.logEntries, "info", HIGH_ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT],
+    assert.deepEqual(lines(target.logEntries, "info", ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT],
       "the served stream's first segment acknowledges it once");
   });
 
@@ -1765,18 +1784,18 @@ describe("the tier delegate's recordings", () => {
     feed.push(segment());
     await settle();
 
-    assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 0, "nothing is acknowledged before recording turns on");
+    assert.equal(logCount(target.logEntries, "info", ACKNOWLEDGED), 0, "nothing is acknowledged before recording turns on");
 
     target.control.recordingAllowed = true;
     target.control.changeOperatingMode({ field: "recordingActive", reason: "write", value: true });
 
-    assert.deepEqual(lines(target.logEntries, "info", HIGH_ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT],
+    assert.deepEqual(lines(target.logEntries, "info", ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT],
       "the write acknowledges it at once");
 
     feed.push(segment());
     await settle();
 
-    assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 1, "and a later segment writes nothing more");
+    assert.equal(logCount(target.logEntries, "info", ACKNOWLEDGED), 1, "and a later segment writes nothing more");
   });
 
   test("recording turned off by a write after a restore writes the disable line and clears Motion Detected", () => {
@@ -2047,7 +2066,7 @@ describe("the tier delegate's recordings", () => {
     first.feed.push(segment());
     await settle();
 
-    assert.deepEqual(lines(target.logEntries, "info", HIGH_ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT], "the served stream's first segment acknowledges recording");
+    assert.deepEqual(lines(target.logEntries, "info", ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT], "the served stream's first segment acknowledges recording");
 
     first.stream.release();
 
@@ -2056,7 +2075,7 @@ describe("the tier delegate's recordings", () => {
     second.feed.push(segment());
     await settle();
 
-    assert.deepEqual(lines(target.logEntries, "info", HIGH_ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT],
+    assert.deepEqual(lines(target.logEntries, "info", ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT],
       "and the next demand's first segment acknowledges nothing more");
   });
 
@@ -2072,12 +2091,12 @@ describe("the tier delegate's recordings", () => {
     await settle();
 
     assert.deepEqual([ medium.stream.tier.recorded, medium.stream.events.length ], [ true, 1 ], "the vacuity guard: the delegate wrote the recorded Medium's segment");
-    assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 0, "a recorded tier other than the served one acknowledges nothing as it delivers");
+    assert.equal(logCount(target.logEntries, "info", ACKNOWLEDGED), 0, "a recorded tier other than the served one acknowledges nothing as it delivers");
 
     demandWithFeed(target, 0).feed.push(segment());
     await settle();
 
-    assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 1, "and the served tier's acknowledges recording once");
+    assert.equal(logCount(target.logEntries, "info", ACKNOWLEDGED), 1, "and the served tier's acknowledges recording once");
   });
 
   /* A recorded tier other than the served one readies nothing as it delivers first, and its demand's end clears no readiness the served tier's delivery set: Low
@@ -2098,12 +2117,12 @@ describe("the tier delegate's recordings", () => {
     await settle();
 
     assert.deepEqual([ low.stream.tier.recorded, low.stream.events.length ], [ true, 1 ], "the vacuity guard: the delegate wrote the recorded Low's segment");
-    assert.equal(logCount(target.logEntries, "info", HIGH_ACKNOWLEDGED), 0, "Low delivering first and ending acknowledges nothing");
+    assert.equal(logCount(target.logEntries, "info", ACKNOWLEDGED), 0, "Low delivering first and ending acknowledges nothing");
 
     demandWithFeed(target, 0).feed.push(segment());
     await settle();
 
-    assert.deepEqual(lines(target.logEntries, "info", HIGH_ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT], "the served High's delivery acknowledges recording once");
+    assert.deepEqual(lines(target.logEntries, "info", ACKNOWLEDGED), [TIMESHIFTED_ACKNOWLEDGMENT], "the served High's delivery acknowledges recording once");
 
     const again = demandWithFeed(target, 2);
 
@@ -2168,8 +2187,8 @@ describe("the tier delegate recording on demand", () => {
   // The catalog's default selection, every quality available and the timeshift option off, which keeps nothing running and records every tier on demand.
   const ON_DEMAND: TierSelection = { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: null };
 
-  // The acknowledgment a camera recording on demand writes at the defaults, in the owner's words.
-  const ACKNOWLEDGMENT = "HKSV: High [HEVC], event footage at 1920x1080@30fps, 4 Mbps.";
+  // The acknowledgment a camera recording on demand writes at the defaults, every recorded tier named and none marked.
+  const ACKNOWLEDGMENT = ACKNOWLEDGED + "1920x1080@30fps (High, 4 Mbps), 1280x720@25fps (Medium, 1.5 Mbps), 640x360@15fps (Low, 300 kbps).";
 
   test("the recording option names every tier on demand and no prebuffer, with the sensor and the recording switch as on every camera, and no tier is kept running",
     () => {
@@ -2202,14 +2221,17 @@ describe("the tier delegate recording on demand", () => {
   /* The delegate reads every tier's supply and the served tier from the description it builds the controller with, which the timeshift list decides: each
    * timeshifted tier is buffered and kept running, every other tier is on demand, and the served tier is the best buffered one, or the best where none is. The
    * recording option and the tiers HAP-NodeJS keeps running therefore always agree, the prebuffer is stated exactly where a tier is buffered, and the acknowledgment
-   * names the served tier, led by the film frames exactly where it is buffered: written at once and unmarked on demand, and marked once the served stream delivers.
-   * Low alone timeshifted serves Low, though High and Medium are recorded too.
+   * names every recorded tier, the served one first, each led by the film frames exactly where it is buffered: written at once where the served tier is on demand,
+   * and once the served stream delivers where it is buffered. Low alone timeshifted serves Low, though High and Medium are recorded too.
    */
-  test("a camera records every tier, buffering each the timeshift list names with the prebuffer, and acknowledges the served tier, marked where it is buffered",
+  test("a camera records every tier, buffering each the timeshift list names with the prebuffer, and acknowledges each, marked where it is buffered",
     async () => {
 
       const every = [ "HIGH", "MEDIUM", "LOW" ] as const;
-      const LOW_ACKNOWLEDGMENT = "HKSV: \u{1F39E}\u{FE0F} Low [HEVC], event footage at 640x360@15fps, 300 kbps.";
+      const LOW_ACKNOWLEDGMENT = ACKNOWLEDGED + MARK + "640x360@15fps (Low, 300 kbps), 1920x1080@30fps (High, 4 Mbps), 1280x720@25fps (Medium, 1.5 Mbps).";
+      const EVERY_ACKNOWLEDGMENT = ACKNOWLEDGED + MARK + "1920x1080@30fps (High, 4 Mbps), " + MARK + "1280x720@25fps (Medium, 1.5 Mbps), " + MARK +
+        "640x360@15fps (Low, 300 kbps).";
+      const LOW_OVER_MEDIUM_ACKNOWLEDGMENT = ACKNOWLEDGED + MARK + "640x360@15fps (Low, 300 kbps), 1280x720@25fps (Medium, 1.5 Mbps).";
       const cases: { buffered: number[]; label: string; line: string; recorded: number[]; selection: TierSelection; servedId: number }[] = [
 
         { buffered: [], label: "the timeshift option off", line: ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: { available: every, timeshift: null }, servedId: 0 },
@@ -2217,11 +2239,11 @@ describe("the tier delegate recording on demand", () => {
         { buffered: [0], label: "High listed", line: TIMESHIFTED_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: { available: every, timeshift: ["HIGH"] },
           servedId: 0 },
         { buffered: [2], label: "Low alone listed", line: LOW_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: { available: every, timeshift: ["LOW"] }, servedId: 2 },
-        { buffered: [ 0, 1, 2 ], label: "every quality listed", line: TIMESHIFTED_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ],
+        { buffered: [ 0, 1, 2 ], label: "every quality listed", line: EVERY_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ],
           selection: { available: every, timeshift: every }, servedId: 0 },
-        { buffered: [1], label: "Medium the best available and listed", line: "HKSV: \u{1F39E}\u{FE0F} Medium [HEVC], event footage at 1280x720@25fps, 1.5 Mbps.",
+        { buffered: [1], label: "Medium the best available and listed", line: MEDIUM_ACKNOWLEDGMENT,
           recorded: [ 1, 2 ], selection: { available: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"] }, servedId: 1 },
-        { buffered: [2], label: "Medium the best available and Low listed", line: LOW_ACKNOWLEDGMENT, recorded: [ 1, 2 ],
+        { buffered: [2], label: "Medium the best available and Low listed", line: LOW_OVER_MEDIUM_ACKNOWLEDGMENT, recorded: [ 1, 2 ],
           selection: { available: [ "MEDIUM", "LOW" ], timeshift: ["LOW"] }, servedId: 2 }
       ];
 
@@ -2250,8 +2272,8 @@ describe("the tier delegate recording on demand", () => {
         // eslint-disable-next-line no-await-in-loop -- Each camera's served stream delivers in turn.
         await settle();
 
-        assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), [line], label + ": and the acknowledgment names the served tier once, led by the film frames " +
-          "exactly where the served tier is buffered");
+        assert.deepEqual(lines(target.logEntries, "info", "HKSV: "), [line], label + ": and the acknowledgment names every recorded tier once, the served one first, " +
+          "each led by the film frames exactly where it is buffered");
       }
     });
 
