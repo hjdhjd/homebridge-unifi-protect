@@ -355,10 +355,16 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     this.configureInfo();
 
     // State the native streaming option for a camera that meets every other term of the multi-tier camera stack's rule, since only there does it decide the camera's
-    // stack.
+    // stack. A camera that HEVC alone keeps off native streaming is told how to switch to it: Super Encoding in Protect, which offers a camera that can encode AV1 a
+    // choice of Auto or AV1, where Auto is HEVC.
     if(this.#suitsTierStack) {
 
       this.announceFeature({ label: "Native HomeKit streaming", option: "Video.Stream.Native" });
+    } else if(this.#awaitsHevc) {
+
+      this.log.warn(this.ufp.featureFlags.videoCodecs.includes("av1") ?
+        "Native HomeKit streaming requires HEVC. Set Super Encoding to Auto in this camera's Recording Settings in Protect, then restart Homebridge." :
+        "Native HomeKit streaming requires HEVC. Turn on Super Encoding in this camera's Recording Settings in Protect, then restart Homebridge.");
     }
 
     // Configure MQTT services.
@@ -605,6 +611,14 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
 
       this.stream?.noteSourceChanged?.();
       this.packageCamera?.stream?.noteSourceChanged?.();
+
+      // A camera that turns to HEVC while it holds the single-tier camera stack keeps that stack for the run. Where it now meets every term of the multi-tier camera
+      // stack's rule, it is told that a restart moves it to native streaming.
+      if((this.#tierStack === false) && this.#suitsTierStack && this.hasFeature("Video.Stream.Native")) {
+
+        this.log.info("This camera now uses HEVC. Restart Homebridge to stream it natively.");
+      }
+
       void this.acquireStreaming().reconcile();
     });
 
@@ -2494,7 +2508,21 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
   // Whether the camera meets every term of the multi-tier camera stack's rule but the native streaming option, which is where that option alone decides its stack.
   get #suitsTierStack(): boolean {
 
-    return this.platform.carriesTierStack && (this.videoCodec === "h265") && this.isHksvCapable && !this.hasFeature("Video.Crop");
+    return (this.videoCodec === "h265") && this.#suitsTierStackButCodec;
+  }
+
+  // Whether the camera meets every term of the multi-tier camera stack's rule but its codec and the native streaming option.
+  get #suitsTierStackButCodec(): boolean {
+
+    return this.platform.carriesTierStack && this.isHksvCapable && !this.hasFeature("Video.Crop");
+  }
+
+  /* Whether HEVC is all that keeps native streaming off this camera: its record names another codec, it meets every other term of the multi-tier camera stack's rule
+   * with native streaming on, and HEVC is among the codecs Protect reports it can encode, which is what makes switching to it something the user can do.
+   */
+  get #awaitsHevc(): boolean {
+
+    return (this.videoCodec !== "h265") && this.#suitsTierStackButCodec && this.hasFeature("Video.Stream.Native") && this.ufp.featureFlags.videoCodecs.includes("h265");
   }
 
   // Hold the stack a derivation that yields profiles was built for. The first such derivation decides, and every later one keeps the decision: a rebuild stays on

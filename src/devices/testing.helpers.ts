@@ -43,6 +43,7 @@ export interface TestCameraFeatureFlags {
   isDoorbell: boolean;
   smartDetectAudioTypes: string[];
   smartDetectTypes: string[];
+  videoCodecs: string[];
 }
 
 /**
@@ -99,6 +100,7 @@ export function makeCameraConfig(options: { accessDeviceMetadata?: { featureFlag
       isDoorbell: false,
       smartDetectAudioTypes: [],
       smartDetectTypes: [],
+      videoCodecs: [],
       ...options.featureFlags
     },
     firmwareVersion: "5.0.0",

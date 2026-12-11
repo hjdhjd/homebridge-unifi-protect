@@ -521,6 +521,84 @@ describe("a camera on a host carrying the stack", () => {
     }
   });
 
+  test("a camera that HEVC alone keeps off native streaming is told once at setup how to switch to it, by whether it can encode AV1, and a camera with no HEVC to " +
+    "switch to, or that its options, its motion detection or its host keep off native streaming, is told nothing", async () => {
+
+    const REQUIRES_LINE = "Native HomeKit streaming requires HEVC.";
+    const AUTO_LINE = REQUIRES_LINE + " Set Super Encoding to Auto in this camera's Recording Settings in Protect, then restart Homebridge.";
+    const TURN_ON_LINE = REQUIRES_LINE + " Turn on Super Encoding in this camera's Recording Settings in Protect, then restart Homebridge.";
+    const hevc = [ "h264", "h265" ];
+    const av1 = [ "h264", "h265", "av1" ];
+
+    const cases: { codec: string; featureFlags?: Partial<TestCameraFeatureFlags>; label: string; stack?: HostStack; told: Nullable<string>;
+      userOptions?: string[]; }[] = [
+
+      { codec: "h264", featureFlags: { videoCodecs: hevc }, label: "an H.264 camera that can encode HEVC", told: TURN_ON_LINE },
+      { codec: "h264", featureFlags: { videoCodecs: av1 }, label: "an H.264 camera that can encode AV1", told: AUTO_LINE },
+      { codec: "av1", featureFlags: { videoCodecs: av1 }, label: "an AV1 camera", told: AUTO_LINE },
+      { codec: "h264", featureFlags: { videoCodecs: ["h264"] }, label: "an H.264 camera that cannot encode HEVC", told: null },
+      { codec: "h264", featureFlags: { videoCodecs: hevc }, label: "an H.264 camera with native streaming off", told: null,
+        userOptions: ["Disable.Video.Stream.Native"] },
+      { codec: "h264", featureFlags: { videoCodecs: hevc }, label: "a cropped H.264 camera", told: null, userOptions: ["Enable.Video.Crop"] },
+      { codec: "h264", featureFlags: { hasMotionDetection: false, videoCodecs: hevc }, label: "an H.264 camera without motion detection", told: null },
+      { codec: "h264", featureFlags: { videoCodecs: hevc }, label: "an H.264 camera on a released host", stack: "none", told: null },
+      { codec: "h265", featureFlags: { videoCodecs: hevc }, label: "an HEVC camera", told: null }
+    ];
+
+    for(const { codec, featureFlags, label, stack = "stand-in", told, userOptions } of cases) {
+
+      // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
+      const { logEntries } = await buildCamera({ codec, featureFlags, stack, userOptions });
+
+      assert.equal(logCount(logEntries, "warn", REQUIRES_LINE), told ? 1 : 0, label + (told ? " is told once at warn" : " is told nothing"));
+
+      if(told) {
+
+        assert.equal(logCount(logEntries, "warn", told), 1, label + " is told the step its Super Encoding setting takes");
+      }
+    }
+  });
+
+  test("a camera that turns to HEVC while it holds the single-tier camera stack is told once that a restart moves it to native streaming, and a camera native " +
+    "streaming would still not serve, or one on the multi-tier camera stack, is told nothing", async () => {
+
+    const NOW_HEVC_LINE = "This camera now uses HEVC. Restart Homebridge to stream it natively.";
+    const hevc = [ "h264", "h265" ];
+    const turned = await buildCamera({ codec: "h264", featureFlags: { videoCodecs: hevc }, stack: "stand-in" });
+
+    assert.equal(turned.camera.usesTierStack, false, "the H.264 camera decides the single-tier camera stack");
+    assert.equal(logCount(turned.logEntries, "info", NOW_HEVC_LINE), 0, "the vacuity guard: nothing is told before the codec turns");
+
+    turned.store.pushCameraPatch(turned.id, { videoCodec: "h265" });
+    await settle();
+
+    assert.equal(logCount(turned.logEntries, "info", NOW_HEVC_LINE), 1, "the turn to HEVC is told once at info");
+    assert.equal(turned.camera.usesTierStack, false, "and the camera keeps the single-tier camera stack until a restart");
+
+    const cases: { codec: string; label: string; userOptions?: string[] }[] = [
+
+      { codec: "h264", label: "a camera with native streaming off", userOptions: ["Disable.Video.Stream.Native"] },
+      { codec: "h264", label: "a cropped camera", userOptions: ["Enable.Video.Crop"] },
+      { codec: "h265", label: "a camera on the multi-tier camera stack" }
+    ];
+
+    for(const { codec, label, userOptions } of cases) {
+
+      // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
+      const { id, logEntries, store } = await buildCamera({ codec, featureFlags: { videoCodecs: hevc }, stack: "stand-in", userOptions });
+
+      // Each camera leaves HEVC, a step that changes nothing on a camera that starts on H.264, and then turns to it.
+      store.pushCameraPatch(id, { videoCodec: "h264" });
+      // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
+      await settle();
+      store.pushCameraPatch(id, { videoCodec: "h265" });
+      // eslint-disable-next-line no-await-in-loop -- Each camera is its own case.
+      await settle();
+
+      assert.equal(logCount(logEntries, "info", NOW_HEVC_LINE), 0, label + " is told nothing");
+    }
+  });
+
   test("a doorbell's package camera stands on the single-tier camera stack with its doorbell under each new term, and crops nothing there", async () => {
 
     for(const option of [ "Enable.Video.Crop", "Disable.Video.Stream.Native" ]) {
