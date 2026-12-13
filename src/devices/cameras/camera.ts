@@ -162,9 +162,10 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
   // The composed ambient light capability, built the first time this camera reconciles and held for the rest of its life, which the accessor's single assignment is what
   // holds. Nullable until then, and again once the camera is torn down.
   #ambientLight: Nullable<AmbientLightCapability> = null;
-  // The controller behind the signal a recording on HAP-NodeJS's multi-tier camera stack is answered with, held beside the HKSV recording switch's persisted state:
-  // aborted while the switch reads off, which ends the recording in flight and declines every later one, and a fresh one takes its place as the switch reads on again,
-  // since an aborted signal declines every recording it answers. The camera aligns it with the switch wherever the switch's state is set.
+  // The controller behind the signal every recording path reads the HKSV recording switch through, held beside the switch's persisted state: aborted while the switch
+  // reads off, which ends a recording in flight on HAP-NodeJS's multi-tier camera stack and declines every later one whichever stack the camera stands on, and a
+  // fresh one takes its place as the switch reads on again, since an aborted signal declines every recording it answers. The camera aligns it with the switch wherever
+  // the switch's state is set.
   #hksvRecording = new AbortController();
   // The composed streaming capability, acquired when this camera is configured and held for the rest of its life. Nullable, which is what makes the NVR-walk reads total:
   // a camera whose capability was never acquired - and one already torn down - optional-chains to a no-op.
@@ -2571,8 +2572,9 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     return this.fromRecord((config) => config.videoCodec, null);
   }
 
-  // The signal each recording on HAP-NodeJS's multi-tier camera stack is answered with, read at each recording a hub opens, which the HKSV recording switch aborts
-  // while it reads off. A camera without the switch, the package camera among them, never aborts it.
+  // The signal the HKSV recording switch aborts while it reads off, the switch's one reading for every recording path: each recording on HAP-NodeJS's multi-tier
+  // camera stack is answered with it, read at each recording a hub opens, and the single-tier camera stack's recording delegate reads it at each recording. A camera
+  // without the switch never aborts it, and the package camera answers its doorbell's.
   public get hksvRecordingSignal(): AbortSignal {
 
     return this.#hksvRecording.signal;

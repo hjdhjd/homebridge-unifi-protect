@@ -1313,6 +1313,77 @@ describe("a doorbell's package camera and its status light", () => {
   });
 });
 
+/* A doorbell's HKSV recording switch is the one switch for the hardware it shares with its package camera, which stands none of its own and answers each recording
+ * with its doorbell's signal, whichever stack it stands on.
+ */
+describe("a doorbell's package camera and its doorbell's HKSV recording switch", () => {
+
+  // Build a doorbell with a package camera and the HKSV recording switch on the host a row names, and read the switch and the package camera.
+  async function buildSwitchedDoorbell(stack: HostStack): Promise<BuiltCamera & { packageCamera: ProtectCameraPackage; recordingSwitch: Service }> {
+
+    const built = await buildCamera({ channels: [ ...RTSP_CHANNELS, PACKAGE_CHANNEL ], codec: "h265", featureFlags: { hasPackageCamera: true, isDoorbell: true },
+      production: true, stack, userOptions: ["Enable.Video.HKSV.Recording.Switch"] });
+    const { packageCamera } = built.camera;
+    const recordingSwitch = built.camera.accessory.getServiceById(Service.Switch, ProtectReservedNames.SWITCH_HKSV_RECORDING);
+
+    assert.ok(packageCamera && recordingSwitch, "the vacuity guard: the doorbell composed its package camera and stands its HKSV recording switch");
+    assert.equal(packageCamera.accessory.getServiceById(Service.Switch, ProtectReservedNames.SWITCH_HKSV_RECORDING), undefined,
+      "the package camera stands no switch of its own");
+
+    return { ...built, packageCamera, recordingSwitch };
+  }
+
+  test("on the stack, the doorbell's switch turning off ends the package camera's recording in flight and declines later ones, and turning it on records again",
+    async () => {
+
+      const { packageCamera, recordingSwitch } = await buildSwitchedDoorbell("stand-in");
+      const control = tierController(packageCamera);
+      const { stream } = packageCamera;
+      const outcomes: string[] = [];
+
+      assert.ok(packageCamera.usesTierStack && stream, "the package camera stands on the stack and holds its delegate");
+
+      control.on("recording-ended", (end: { outcome: string }) => outcomes.push(end.outcome));
+      control.startRecording({ streamId: 1 });
+
+      assert.equal(stream.isRecordingTransmitting, true, "a package camera recording starts while the doorbell's switch is on");
+
+      await triggerSet(recordingSwitch.getCharacteristic(Characteristic.On), false);
+      await settle();
+
+      assert.deepEqual(outcomes, ["aborted"], "turning the doorbell's switch off ends the package camera's recording in flight with the outcome aborted");
+
+      control.startRecording({ streamId: 2 });
+
+      assert.equal(stream.isRecordingTransmitting, false, "and a later package camera recording is declined while the switch is off");
+
+      await triggerSet(recordingSwitch.getCharacteristic(Characteristic.On), true);
+      control.startRecording({ streamId: 3 });
+      await settle();
+
+      assert.equal(stream.isRecordingTransmitting, true, "turning the doorbell's switch on again records the next one");
+    });
+
+  test("on the single-tier camera stack, the package camera's recording signal is its doorbell's, aborted while the switch is off and live once it is on again",
+    async () => {
+
+      const { camera, packageCamera, recordingSwitch } = await buildSwitchedDoorbell("none");
+
+      assert.equal(packageCamera.usesTierStack, false, "the package camera stands on the single-tier camera stack");
+      assert.equal(packageCamera.hksvRecordingSignal.aborted, false, "the package camera's signal is live while the doorbell's switch is on");
+
+      await triggerSet(recordingSwitch.getCharacteristic(Characteristic.On), false);
+
+      assert.equal(packageCamera.hksvRecordingSignal, camera.hksvRecordingSignal, "the package camera answers its doorbell's signal");
+      assert.equal(packageCamera.hksvRecordingSignal.aborted, true, "which the switch turning off aborts");
+
+      await triggerSet(recordingSwitch.getCharacteristic(Characteristic.On), true);
+
+      assert.deepEqual([ packageCamera.hksvRecordingSignal === camera.hksvRecordingSignal, packageCamera.hksvRecordingSignal.aborted ], [ true, false ],
+        "and turning the switch on again gives the doorbell and its package camera the fresh live signal");
+    });
+});
+
 /* The local run loads a HAP-NodeJS that carries the multi-tier camera stack, on which each row builds a real camera over that HAP-NodeJS with the stack's real
  * controller. These rows read what HAP-NodeJS itself stands on the accessory. CI's released HAP-NodeJS carries no stack, and the rows skip there.
  */

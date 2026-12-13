@@ -1370,11 +1370,11 @@ export class ProtectNvr {
   }
 
   // Construct a package camera for a doorbell capability that has provisioned one. The same graph-assembly reasoning as createDoorbellCapability: the capability keeps
-  // the entire lazy decision (the package-flag observer, the stability sweep, the private parent projection), and only the new moves here. The capability passes the
-  // accessory it created or found plus its own parent projection; this method holds one new and no policy.
-  public createPackageCamera(accessory: ProtectAccessory, device: Camera): ProtectCameraPackage {
+  // the entire lazy decision (the package-flag observer, the stability sweep, the private parent projection), and only the new moves here. The capability passes its
+  // camera, the package camera's parent, with the accessory it created or found and its own parent projection; this method holds one new and no policy.
+  public createPackageCamera(camera: ProtectCamera, accessory: ProtectAccessory, device: Camera): ProtectCameraPackage {
 
-    return new ProtectCameraPackage(this, accessory, device);
+    return new ProtectCameraPackage(this, accessory, device, camera);
   }
 
   // Construct an ambient light capability for a camera. The same graph-assembly reasoning as createDoorbellCapability: the camera keeps the entire lifecycle decision

@@ -352,8 +352,9 @@ export class DoorbellCapability extends ProtectDeviceCapability<ProtectCamera> {
     // live camera projection rather than holding a synthesized config snapshot. It is self-observing: its display name is the parent's name plus the display suffix,
     // applied through its homeKitName delegation, and its own name, firmware, and availability observers keep it tracking the shared device live - this capability owns
     // only its lifecycle (the WHEN, the observers, the sweep triggers), never its construction; only the new lives at the composition root, so no sibling-class
-    // value-import. A package camera whose setup threw is released by configured() rather than left running unowned.
-    return configured(this.nvr.createPackageCamera(packageCameraAccessory, this.#device));
+    // value-import. The package camera holds this camera as its parent, whose HKSV recording switch governs its recordings. A package camera whose setup threw is
+    // released by configured() rather than left running unowned.
+    return configured(this.nvr.createPackageCamera(this.host, packageCameraAccessory, this.#device));
   }
 
   /* Reconcile the package camera's lifecycle against the controller's live capability flag, as a no-op in both directions when nothing has changed. The

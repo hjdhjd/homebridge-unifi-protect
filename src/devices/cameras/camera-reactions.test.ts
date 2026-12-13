@@ -614,8 +614,9 @@ describe("camera-family observer reactions and bound read handlers (camera-react
     test("a package camera whose controller registration gives it an operating-mode service carries neither control", async () => {
 
       // The package channel is provisioned, so the package registers its controller during construction, and the registration gives the package accessory an
-      // operating-mode service of its own.
-      built = await buildCamera({ channels: G6_PRO_ENTRY_CHANNELS, construct: (nvr, accessory, device) => new ProtectCameraPackage(nvr, accessory, device),
+      // operating-mode service of its own. The package camera is built beside a parent camera over the same record, as the doorbell capability builds one.
+      built = await buildCamera({ channels: G6_PRO_ENTRY_CHANNELS,
+        construct: (nvr, accessory, device) => new ProtectCameraPackage(nvr, accessory, device, new ProtectCamera(nvr, makeTestAccessory("Test Camera Parent"), device)),
         featureFlags: { ...featureFlags, hasPackageCamera: true }, seedAccessory: mirrorOperatingMode });
 
       const operatingMode = built.accessory.getService(Service.CameraOperatingMode);
@@ -1063,11 +1064,12 @@ describe("camera-family observer reactions and bound read handlers (camera-react
 
       await setCameraOnline(watch, false);
 
-      // A package camera over the SAME physical device, built as the controller root builds it and configured as the doorbell capability configures it. Its parent's
-      // watch is deliberately never armed here, so any line the advance produces could only have come from the package.
+      // A package camera over the SAME physical device, built as the controller root builds it, beside the watched camera as its parent, and configured as the
+      // doorbell capability configures it. Its parent's watch is deliberately never armed here, which leaves the package the only source of any line the advance
+      // produces.
       const packageCamera = configured(new InspectablePackageCamera(watch.nvr as unknown as ProtectNvr,
         makeTestAccessory("Test Camera Package", watch.cameraConfig.mac + ".PackageCamera"),
-        new TestCameraProjection(watch.cameraConfig.id, watch.nvr.client.state) as unknown as Camera));
+        new TestCameraProjection(watch.cameraConfig.id, watch.nvr.client.state) as unknown as Camera, watch.camera));
 
       await settle();
 

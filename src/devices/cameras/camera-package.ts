@@ -2,16 +2,17 @@
  *
  * camera-package.ts: Package camera device class for UniFi Protect.
  */
+import type { Camera, ProtectState } from "unifi-protect";
 import type { CharacteristicValue, Service } from "homebridge";
 import { PACKAGE_CAMERA_NAME_SUFFIX, ProtectReservedNames, packageCameraId } from "../../types.ts";
+import type { ProtectAccessory, ProtectPersistedContextState } from "../../types.ts";
 import { buildAdvertisedProfiles, buildChannelProfile, formatResolution, formatSizeRates, isPackageChannel } from "../../media/resolution.ts";
 import { presenceChanged, retry } from "homebridge-plugin-utils";
 import type { AdvertisedStreams } from "./camera.ts";
 import type { ChannelProfile } from "../../media/resolution.ts";
 import type { Nullable } from "homebridge-plugin-utils";
 import { ProtectCamera } from "./camera.ts";
-import type { ProtectPersistedContextState } from "../../types.ts";
-import type { ProtectState } from "unifi-protect";
+import type { ProtectNvr } from "../../nvr/nvr.ts";
 
 // Package camera class. Extends ProtectCamera and represents the secondary camera channel on Protect doorbells that ship with one. The package camera is a HomeKit
 // sub-view of its parent doorbell's shared camera projection, not a Protect device of its own - it is self-observing over that shared projection, deriving its identity
@@ -29,6 +30,18 @@ export class ProtectCameraPackage extends ProtectCamera {
   // generation it opened, and every deferred continuation of that activation (the retry resolution, the not-dark reset, the heartbeat-arming decision) re-checks its
   // captured generation before acting, so a superseding off or a newer on cleanly wins the race.
   #flashlightGeneration = 0;
+
+  // The doorbell camera this package camera is a second view of, whose HKSV recording switch governs the package camera's recordings as well as its own. The doorbell
+  // capability that composes the package camera belongs to it and releases the package camera before it goes, which bounds the package camera's life by its parent's.
+  readonly #parent: ProtectCamera;
+
+  // Create an instance over the package camera's own accessory and the projection it shares with its parent, beside the parent camera itself.
+  constructor(nvr: ProtectNvr, accessory: ProtectAccessory, device: Camera, parent: ProtectCamera) {
+
+    super(nvr, accessory, device);
+
+    this.#parent = parent;
+  }
 
   // Spawn the package camera's bespoke observer set, deliberately REPLACING the camera set rather than extending it - no super call. The camera reactions must never
   // spawn here: the reclassification observer would arm a flap-triggered doorbell-capability attach against the package accessory (an isDoorbell flap on the shared
@@ -65,6 +78,13 @@ export class ProtectCameraPackage extends ProtectCamera {
   public override get isAvailable(): boolean {
 
     return super.isAvailable && !this.nvr.removals.isPending(this.accessory.UUID);
+  }
+
+  // The package camera records under its doorbell's HKSV recording switch, the one switch for the hardware the two share, and answers each recording with its
+  // parent's signal, read at each recording as the parent reads its own, which keeps the switch's state in the one place it is set.
+  public override get hksvRecordingSignal(): AbortSignal {
+
+    return this.#parent.hksvRecordingSignal;
   }
 
   // The package camera's MQTT topics sit under its parent's MAC, and the parent speaks for that availability topic, so a package camera keeps no statement of its own.

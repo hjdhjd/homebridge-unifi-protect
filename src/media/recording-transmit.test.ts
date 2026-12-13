@@ -299,6 +299,25 @@ describe("recording delegate transmit-path behavior", () => {
     assert.equal(recordingProcessFactory.createCalls.length, 0);
   });
 
+  /* The HKSV recording switch's decline, the accept-path arrange with one difference: the camera's recording signal reads aborted, which is how the camera's switch,
+   * or a package camera's doorbell's, reads off. The accessory's context holds no switch state of its own, which makes the decline proof that the delegate reads the
+   * signal.
+   */
+  test("declines a transmit-ready event while the camera's HKSV recording signal reads aborted, and never constructs the FFmpeg process", async () => {
+
+    const recordingProcessFactory = new TestRecordingProcessFactory(new TestRecordingProcess({ initSegment: Buffer.from("init"), segments: [Buffer.from("seg1")] }));
+    const { clock, delegate, host } = await buildTransmittingDelegate(recordingProcessFactory);
+
+    assert.equal(host.accessory.context.hksvRecordingDisabled, undefined, "the vacuity guard: the accessory's context holds no switch state");
+
+    host.hksvRecording.abort();
+
+    const packets = await drainPaced(delegate.handleRecordingStreamRequest(1, new AbortController().signal), clock);
+
+    assert.deepEqual(packets.map(({ data, isLast }) => [ data.length, isLast ]), [[ 1, true ]], "the event declines with the one end-of-stream packet");
+    assert.equal(recordingProcessFactory.createCalls.length, 0, "and the FFmpeg process is never constructed");
+  });
+
   /* The transmit path's last gate, and the buffer revival that rides it.
    *
    * The buffer holds a committed profile and a full window of media, so every earlier gate clears, but the subscription underneath can no longer produce an

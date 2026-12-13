@@ -133,8 +133,9 @@ export class TestCameraHost implements ProtectCameraHost {
     twoWayAudioDirect: false
   };
 
-  // The controller behind the signal each recording on the multi-tier camera stack is answered with, live by default, which a row aborts to stand for the camera's
-  // HKSV recording switch turning off and replaces to stand for it turning on again.
+  // The controller behind the signal the camera's HKSV recording switch is read through, which each recording on the multi-tier camera stack is answered with and the
+  // single-tier camera stack's recording delegate reads, live by default, which a row aborts to stand for the switch turning off and replaces to stand for it turning
+  // on again.
   public hksvRecording = new AbortController();
 
   public get hksvRecordingSignal(): AbortSignal {

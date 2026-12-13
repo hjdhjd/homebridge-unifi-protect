@@ -175,7 +175,7 @@ export class ProtectRecordingDelegate implements CameraRecordingDelegate {
      * this event declines whether or not the start succeeds...and waiting would hold HomeKit's recording stream open past its close for as long as the livestream takes
      * to establish or give up. The reconcile's promise never rejects, so discarding it cannot float a rejection.
      */
-    if(!this.accessory.context.hksvRecordingDisabled && this.isRecording && !this.timeshift.isStarted) {
+    if(!this.protectCamera.hksvRecordingSignal.aborted && this.isRecording && !this.timeshift.isStarted) {
 
       void this.configureTimeshifting();
     }
@@ -184,7 +184,7 @@ export class ProtectRecordingDelegate implements CameraRecordingDelegate {
     // check covers both "timeshift never started" (time is zero) and "timeshift started but prebuffer not yet filled". Removing the trailing !this.ffmpegStream check
     // breaks TypeScript's narrowing at the subsequent direct access (the recording process's stream() invocation)...TypeScript does not track field assignments across
     // method calls.
-    if(this.accessory.context.hksvRecordingDisabled || this.timeshift.isRestarting || !this.protectCamera.isReachable ||
+    if(this.protectCamera.hksvRecordingSignal.aborted || this.timeshift.isRestarting || !this.protectCamera.isReachable ||
       (this.timeshift.time < this.timeshift.configuredDuration) || !this.startTransmitting() || !this.ffmpegStream) {
 
       // Stop transmitting.
@@ -645,7 +645,7 @@ export class ProtectRecordingDelegate implements CameraRecordingDelegate {
     // Inform the user if we've recorded something. The decision is session-scoped by design: the per-event counters prove a real recording happened (a transmitted
     // segment is impossible unless the event started against a live buffer), so an accepted event logs its summary in every teardown mode - including one whose
     // source died mid-flight, which is still a recording HomeKit accepted. Live buffer state has no vote in a per-event decision.
-    if(!this.accessory.context.hksvRecordingDisabled && this.session.timeshiftedSegments && this.session.transmittedSegments) {
+    if(!this.protectCamera.hksvRecordingSignal.aborted && this.session.timeshiftedSegments && this.session.transmittedSegments) {
 
       // The duration is the seconds of video actually transmitted to HomeKit: the timeshifted tally counts every fragment written to the recording pipeline (the
       // prebuffer blob's real fragment count plus each live fragment), so multiplying it by the segment length gives the transmitted-video length exactly.

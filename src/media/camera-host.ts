@@ -71,9 +71,10 @@ export interface ProtectCameraHost extends ProtectDeviceContext {
   // crop hints that live only on the camera extension.
   readonly hints: ProtectCameraHints;
 
-  // The signal each recording on HAP-NodeJS's multi-tier camera stack is answered with, read at each recording a hub opens: aborted while the camera's HKSV recording
-  // switch is off, which ends the recording in flight and declines every later one, and a fresh one once the switch is back on. A camera without the switch never
-  // aborts it.
+  // The signal that reads the camera's HKSV recording switch: aborted while the switch is off and a fresh one once it is back on. Each recording on HAP-NodeJS's
+  // multi-tier camera stack is answered with it, read at each recording a hub opens, which ends the recording in flight as it aborts and declines every later one,
+  // and the single-tier camera stack's recording delegate reads it at each recording. A package camera answers its doorbell's, and any other camera without the
+  // switch never aborts it.
   readonly hksvRecordingSignal: AbortSignal;
 
   // Whether this camera can back HomeKit Secure Video - gates recording-delegate construction and the recording/motion controller options.

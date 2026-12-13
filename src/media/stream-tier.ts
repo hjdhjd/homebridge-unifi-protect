@@ -278,9 +278,9 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
 
       /* A camera records every tier its sensor states the use 'both' or 'record' for: each tier marked to record on demand has its stream started at a hub's recording
        * open, and every other is buffered, each recording reaching back the prebuffer HAP-NodeJS defaults to, which the camera states wherever it buffers any recorded
-       * tier. The camera's HKSV recording switch decides whether one is recorded at all: each recording is answered with the signal the camera holds for that switch,
-       * read at each open, which declines a recording while the switch is off and ends the one in flight as it turns off. A sensor that holds no tier is refused by
-       * HAP-NodeJS before it reads the recording option.
+       * tier. The camera's HKSV recording switch, a package camera's its doorbell's, decides whether one is recorded at all: each recording is answered with the
+       * camera's signal for that switch, read at each open, which declines a recording while the switch is off and ends the one in flight as it turns off. A sensor
+       * that holds no tier is refused by HAP-NodeJS before it reads the recording option.
        */
       const buffers = recordedTiers.some(({ recordOnDemand }) => recordOnDemand !== true);
       const recording: CameraBufferRecordingOptions = { ...(buffers ? { prebuffer: PROTECT_HKSV_PREBUFFER } : {}), sensorUUID: sensor.uuid,
@@ -858,10 +858,10 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
   }
 
   /* A message on HAP-NodeJS's recorder channel: the end of a recording of this camera that HomeKit finished with is told under the HKSV log option, while the camera's
-   * recording switch is on, with the length the recorder states. Every camera on the stack shares the channel, and the reader answers a length for this camera's
-   * event alone. HAP-NodeJS calls a subscriber inside its own work, where a throw is an uncaught exception that ends the bridge, which is why the whole read runs
-   * inside one try and a fault, from any message a publisher puts on the channel, is written at debug. The listener calls nothing of the controller, as HAP-NodeJS
-   * asks of a subscriber.
+   * recording switch, a package camera's its doorbell's, is on, with the length the recorder states. Every camera on the stack shares the channel, and the reader
+   * answers a length for this camera's event alone. HAP-NodeJS calls a subscriber inside its own work, where a throw is an uncaught exception that ends the bridge,
+   * which is why the whole read runs inside one try and a fault, from any message a publisher puts on the channel, is written at debug. The listener calls nothing of
+   * the controller, as HAP-NodeJS asks of a subscriber.
    */
   #recorderPublished(message: unknown): void {
 
@@ -869,7 +869,7 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
 
       const seconds = recordingEndedSeconds({ accessoryUUID: this.#host.accessory.UUID, message });
 
-      if((seconds === undefined) || !this.#host.hints.logHksv || this.#host.accessory.context.hksvRecordingDisabled) {
+      if((seconds === undefined) || !this.#host.hints.logHksv || this.#host.hksvRecordingSignal.aborted) {
 
         return;
       }

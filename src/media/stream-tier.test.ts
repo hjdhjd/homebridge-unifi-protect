@@ -2116,8 +2116,11 @@ describe("the tier delegate's recordings", () => {
     const switchedOff = buildDelegate();
 
     switchedOff.host.hints.logHksv = true;
-    switchedOff.host.accessory.context.hksvRecordingDisabled = true;
     switchedOff.control.startRecording({ streamId: 14 });
+
+    assert.equal(switchedOff.delegate.isRecordingTransmitting, true, "the vacuity guard: the recording is in flight as the switch turns off");
+
+    switchedOff.host.hksvRecording.abort();
     publishRecordingEnded(switchedOff, { streamId: 14 });
     switchedOff.control.endRecording({ outcome: "ended", segments: 3, streamId: 14 });
 

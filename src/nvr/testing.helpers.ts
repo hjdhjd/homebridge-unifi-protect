@@ -445,9 +445,9 @@ export class TestProtectNvr {
     return new DoorbellCapability(this as unknown as ProtectNvr, { device: device, host: camera, signal: signal });
   }
 
-  public createPackageCamera(accessory: ProtectAccessory, device: Camera): ProtectCameraPackage {
+  public createPackageCamera(camera: ProtectCamera, accessory: ProtectAccessory, device: Camera): ProtectCameraPackage {
 
-    return new ProtectCameraPackage(this as unknown as ProtectNvr, accessory, device);
+    return new ProtectCameraPackage(this as unknown as ProtectNvr, accessory, device, camera);
   }
 
   public createAmbientLightCapability(camera: ProtectCamera, device: Camera, signal: AbortSignal): AmbientLightCapability {
