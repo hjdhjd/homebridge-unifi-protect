@@ -1306,7 +1306,8 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
      * A camera on HAP-NodeJS's multi-tier camera stack binds a write handler for the status light and night vision that refuses a write while the camera is
      * unavailable and does nothing else: the stack stores a write the handler lets through and reports it as its controller's operating-mode change, which its
      * delegate hands to applyOperatingModeWrite, and a handler that commanded the camera here would command it a second time for the one write. The put-back
-     * applyOperatingModeWrite makes serves a command the controller refuses, and a reset and a restore are put back through putOperatingModeBack.
+     * applyOperatingModeWrite makes serves a command the controller refuses and a status light write with the status light option off, and a reset and a restore are
+     * put back through putOperatingModeBack.
      */
     const statusLightTransition = this.configureStatusLight(service);
     const nightVisionTransition = validCharacteristic({ characteristic: this.hap.Characteristic.NightVision, service,
@@ -1348,7 +1349,7 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
    * characteristic stands where offersStatusLight reads true, reads the light's own state and takes its first value, and its transition goes back to the caller, whose
    * persist rule reads it. A camera on the multi-tier camera stack binds the write handler the pass describes, which refuses a write while the camera is unavailable
    * and does nothing else, on this service and on the camera-wide operating-mode service its controller's registration stands, which carries the status light for
-   * every camera on the stack whatever offersStatusLight reads.
+   * every camera on the stack whatever offersStatusLight reads. That service's status light takes the light's own state here, as every push of the light writes it.
    */
   protected configureStatusLight(service: Service): PresenceTransition {
 
@@ -1378,6 +1379,8 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
         onSet(this.answering(() => undefined));
     }
 
+    this.#updateGlobalStatusLight();
+
     return transition;
   }
 
@@ -1396,13 +1399,16 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
   }
 
   /* Command the status light or night vision for a write HomeKit made through HAP-NodeJS's multi-tier camera stack, which reports the write as its controller's
-   * operating-mode change. Each answers under the option that stands its control up, and a command the controller refuses puts the camera's own state back on the
-   * characteristic the write changed, as the camera's own push writes it.
+   * operating-mode change. Each is commanded under the option that stands its control up, and a command the controller refuses puts the camera's own state back on
+   * the characteristic the write changed, as the camera's own push writes it. A status light write with the status light option off commands nothing and puts the
+   * light's own state back on the camera-wide service's status light, the only characteristic that carries the light with the option off.
    *
    * The set handler the camera-details pass binds refuses a write while the camera is unavailable, and one it lets through is stored by the stack and told here
-   * through the operating-mode change. The put-back here serves a command the controller refuses, and a reset and a restore are put back through
-   * putOperatingModeBack. Nothing here rejects, since the delegate voids the promise and a rejection would go unheard: a camera whose controller or record goes away
-   * after its handler let the write through has its command fail, which the shared command-error helper reports and answers as refused.
+   * through the operating-mode change. The put-back here serves a command the controller refuses and a status light write with its option off, and a reset and a
+   * restore are put back through putOperatingModeBack. The option-off put-back runs before the first await, inside the stack's telling of the write: HAP-NodeJS
+   * stores the write and tells of it last, writing nothing after, and the put-back is an update, which the delegate moves nothing for. Nothing here rejects, since
+   * the delegate voids the promise and a rejection would go unheard: a camera whose controller or record goes away after its handler let the write through has its
+   * command fail, which the shared command-error helper reports and answers as refused.
    */
   public async applyOperatingModeWrite(field: "nightVision" | "operatingModeIndicator", value: boolean): Promise<void> {
 
@@ -1416,14 +1422,22 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
       return;
     }
 
-    if(this.hints.ledStatus && !(await this.setStatusLed(value))) {
+    if(!this.hints.ledStatus) {
+
+      this.putOperatingModeBack(field);
+
+      return;
+    }
+
+    if(!(await this.setStatusLed(value))) {
 
       this.putOperatingModeBack(field);
     }
   }
 
-  // Put the camera's own status light or night vision back on the setting HomeKit sees, through the camera's own push of each, which keeps its option gate. The pushes
-  // read the camera's record, so a camera whose record has gone, which has no state of its own left to show, writes nothing.
+  // Put the camera's own status light or night vision back on the setting HomeKit sees, through the camera's own push of each, which keeps each control's option gate
+  // and writes the camera-wide service's status light on the multi-tier camera stack whatever that option reads. The pushes read the camera's record, and a camera
+  // whose record has gone, which has no state of its own left to show, writes nothing.
   public putOperatingModeBack(field: "nightVision" | "operatingModeIndicator"): void {
 
     if(!this.recordPresent) {
@@ -2463,8 +2477,8 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     }
   }
 
-  // Push the status-indicator state from the camera's LED settings: the operating-mode indicator and the standalone status-LED switch. Driven by the ledSettings
-  // observer.
+  // Push the status-indicator state from the camera's LED settings: the operating-mode indicator, the camera-wide service's status light on the multi-tier camera
+  // stack whatever the status light option reads, and the standalone status-LED switch. Driven by the ledSettings observer and by a put-back.
   protected updateStatusIndicator(): void {
 
     if(this.hints.ledStatus) {
@@ -2478,11 +2492,29 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
       }
     }
 
+    this.#updateGlobalStatusLight();
+
     if(this.hasFeature("Device.StatusLed.Switch")) {
 
       this.accessory.getServiceById(this.hap.Service.Switch, ProtectReservedNames.SWITCH_STATUS_LED)?.
         updateCharacteristic(this.hap.Characteristic.On, this.statusLed);
     }
+  }
+
+  /* Write the camera's own status light to the camera-wide operating-mode service HAP-NodeJS stands for a camera on its multi-tier camera stack, whatever the status
+   * light option and the camera's report of a status light read: that service carries the status light for every camera on the stack, and the Home app shows the
+   * light it holds. With the option off it is the only characteristic that carries the light, which would otherwise hold HAP-NodeJS's default or the value it
+   * restored. With the option on, HAP-NodeJS carries the operating-mode service's write to it first, and this write finds the value already there. A camera on the
+   * single-tier camera stack writes nothing, and a camera whose controller has not stood the service yet has nothing to write to.
+   */
+  #updateGlobalStatusLight(): void {
+
+    if(!this.usesTierStack) {
+
+      return;
+    }
+
+    this.accessory.getService(this.hap.Service.CameraGlobalOperatingMode)?.updateCharacteristic(this.hap.Characteristic.CameraOperatingModeIndicator, this.statusLed);
   }
 
   // Push the UniFi Protect recording-mode switch states from the camera's recording settings, when those switches are configured. Driven by the recordingSettings

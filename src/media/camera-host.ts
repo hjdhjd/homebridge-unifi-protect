@@ -53,7 +53,7 @@ export interface ProtectCameraHost extends ProtectDeviceContext {
 
   // Commands the status light or night vision for a write HomeKit made through HAP-NodeJS's multi-tier camera stack, under the same options that stand each control up.
   // The camera's set handler refuses a write while the camera is unavailable, and the stack reports one it lets through as an operating-mode change. A command the
-  // controller refuses puts the camera's own state back. It never rejects.
+  // controller refuses puts the camera's own state back, as does a status light write with the status light option off, which commands nothing. It never rejects.
   applyOperatingModeWrite(field: "nightVision" | "operatingModeIndicator", value: boolean): Promise<void>;
 
   // Turns the package camera's flashlight on or off for a streaming session, past the refusal a HomeKit write meets, so a session ending in an outage still darkens the
@@ -91,8 +91,8 @@ export interface ProtectCameraHost extends ProtectDeviceContext {
   readonly mac: string;
 
   // Puts the camera's own status light or night vision back on the setting HomeKit sees, where HAP-NodeJS's multi-tier camera stack holds another value there: a write
-  // the camera did not take, a reset or a restore. It writes in the turn it is called, under the option that stands each control up, and nothing for a camera whose
-  // record has gone.
+  // the camera did not take, a reset or a restore. It writes in the turn it is called, each control under the option that stands it up and, on the stack, the
+  // camera-wide service's status light whatever that option reads, and nothing for a camera whose record has gone.
   putOperatingModeBack(field: "nightVision" | "operatingModeIndicator"): void;
 
   // Reboots the camera through the controller - the consumer half of livestream self-heal.

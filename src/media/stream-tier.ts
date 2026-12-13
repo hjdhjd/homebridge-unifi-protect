@@ -691,10 +691,10 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
   /* Read HomeKit's recording switch again at an operating-mode change, hand HomeKit's writes of the status light and night vision to the camera, and have the camera
    * put its own status light and night vision back after a reset or a restore. The camera's set handler refuses a write while the camera is unavailable, and one it
    * lets through is stored by the stack and told here through the change, which the camera commands, putting its own state back where the controller refuses the
-   * command, while a reset and a restore are put back through putOperatingModeBack. The recording switch is read alike at every change, whatever its reason, a
-   * reset's and a restore's among them, and ahead of anything that reads the reason. A change that turns recording off writes the line the single-tier camera stack's
-   * recording delegate writes and clears Motion Detected, as it does, and one that turns it on acknowledges it at once where the served tier is ready, and owes it
-   * otherwise.
+   * command or where the status light option is off and the write commands nothing, while a reset and a restore are put back through putOperatingModeBack. The
+   * recording switch is read alike at every change, whatever its reason, a reset's and a restore's among them, and ahead of anything that reads the reason. A change
+   * that turns recording off writes the line the single-tier camera stack's recording delegate writes and clears Motion Detected, as it does, and one that turns it
+   * on acknowledges it at once where the served tier is ready, and owes it otherwise.
    */
   #operatingModeChanged(change: OperatingModeChange): void {
 

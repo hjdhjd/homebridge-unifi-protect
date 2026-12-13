@@ -14,6 +14,7 @@
  * Every camera, channel and identifier here is invented.
  */
 import type { Camera, ProtectCameraChannelConfig } from "unifi-protect";
+import type { CameraVideoTierOptions, OperatingModeChange } from "@homebridge/hap-nodejs";
 import { Characteristic, REAL_TIER_STACK_SKIP, Service, TestStateStore, makeProtectState, makeReleasedHost, makeTestAccessory,
   makeTierHost } from "../../testing.helpers.ts";
 import { FfmpegCodecs, HAPStatus, parseFfmpegVersionParts } from "homebridge-plugin-utils";
@@ -26,7 +27,6 @@ import { afterEach, describe, test } from "node:test";
 import { featureOptionCategories, featureOptions } from "../../options.ts";
 import { makeTestNvr, restoreAccessories } from "../../nvr/testing.helpers.ts";
 import { validOption, validOptionCategory } from "../../webui/option-scope.ts";
-import type { CameraVideoTierOptions } from "@homebridge/hap-nodejs";
 import type { Nullable } from "homebridge-plugin-utils";
 import { PACKAGE_CHANNEL_NAME } from "../../media/resolution.ts";
 import { PROTECT_HKSV_PREBUFFER } from "../../settings.ts";
@@ -170,6 +170,12 @@ function tierUses(camera: { stream: unknown }): Pick<CameraVideoTierOptions, "id
 
   return tiers.map(({ id, keepRunning, quality, recordOnDemand, use }) => ({ id, ...((keepRunning === undefined) ? {} : { keepRunning }), quality,
     ...((recordOnDemand === undefined) ? {} : { recordOnDemand }), use }));
+}
+
+// The commands the camera's record took for one setting, each the payload the camera sent.
+function commands(projection: TestCameraProjection, key: "ispSettings" | "ledSettings"): unknown[] {
+
+  return projection.updateCalls.map(({ payload }) => payload).filter((payload) => (typeof payload === "object") && (payload !== null) && (key in payload));
 }
 
 describe("the streaming-delegate factory on both hosts", () => {
@@ -1053,12 +1059,6 @@ describe("a camera's status light and night vision on the stack", () => {
       nightVision: service.getCharacteristic(Characteristic.NightVision) };
   }
 
-  // The commands the camera's record took for one setting, each the payload the camera sent.
-  function commands(projection: TestCameraProjection, key: "ispSettings" | "ledSettings"): unknown[] {
-
-    return projection.updateCalls.map(({ payload }) => payload).filter((payload) => (typeof payload === "object") && (payload !== null) && (key in payload));
-  }
-
   test("a status light write and a night vision write on a camera whose controller reads lost are refused with HomeKit's status, storing nothing and commanding " +
     "nothing", async () => {
 
@@ -1187,12 +1187,6 @@ describe("a doorbell's package camera and its status light", () => {
         Boolean(service.getCharacteristic(Characteristic.CameraOperatingModeIndicator).value) : undefined };
   }
 
-  // The status light commands the camera's record took, each the payload the camera sent.
-  function ledCommands(projection: TestCameraProjection): unknown[] {
-
-    return projection.updateCalls.map(({ payload }) => payload).filter((payload) => (typeof payload === "object") && (payload !== null) && ("ledSettings" in payload));
-  }
-
   test("with the doorbell's status light option on, the package camera's operating-mode service carries the status light, reading the light, and no night vision",
     async () => {
 
@@ -1209,7 +1203,7 @@ describe("a doorbell's package camera and its status light", () => {
       await packageService.getCharacteristic(Characteristic.CameraOperatingModeIndicator).handleSetRequest(false);
       await settle();
 
-      assert.deepEqual(ledCommands(projection), [], "the characteristic commands nothing itself");
+      assert.deepEqual(commands(projection, "ledSettings"), [], "the characteristic commands nothing itself");
     });
 
   test("a change of the record's status light settings moves the doorbell's status light and the package camera's together", async () => {
@@ -1244,7 +1238,7 @@ describe("a doorbell's package camera and its status light", () => {
     control.changeOperatingMode({ field: "operatingModeIndicator", reason: "write", value: false });
     await settle();
 
-    assert.deepEqual(ledCommands(projection), [{ ledSettings: { isEnabled: false } }], "the write commands the light with its value");
+    assert.deepEqual(commands(projection, "ledSettings"), [{ ledSettings: { isEnabled: false } }], "the write commands the light with its value");
 
     // HAP-NodeJS carries a write's value to every characteristic of its field before it reports the change, and the controller refuses this command.
     projection.updateRejection = new Error("The invented controller refused the command.");
@@ -1252,7 +1246,7 @@ describe("a doorbell's package camera and its status light", () => {
     control.changeOperatingMode({ field: "operatingModeIndicator", reason: "write", value: false });
     await settle();
 
-    assert.equal(ledCommands(projection).length, 2, "the second write commands the light as well");
+    assert.equal(commands(projection, "ledSettings").length, 2, "the second write commands the light as well");
     assert.equal(Boolean(indicator.value), true, "and its refusal leaves the setting reading the light's state");
   });
 
@@ -1267,7 +1261,7 @@ describe("a doorbell's package camera and its status light", () => {
     await assert.rejects(triggerSet(indicator, false), hapStatus(HAPStatus.SERVICE_COMMUNICATION_FAILURE), "the write is refused while the controller reads lost");
 
     assert.equal(Boolean(indicator.value), true, "storing nothing");
-    assert.deepEqual(ledCommands(projection), [], "and commanding nothing");
+    assert.deepEqual(commands(projection, "ledSettings"), [], "and commanding nothing");
 
     nvr.client.connection.isLost = false;
     await triggerSet(indicator, false);
@@ -1275,7 +1269,7 @@ describe("a doorbell's package camera and its status light", () => {
     await settle();
 
     assert.equal(Boolean(indicator.value), false, "a write while the camera is available is stored");
-    assert.deepEqual(ledCommands(projection), [{ ledSettings: { isEnabled: false } }], "and commands the shared light once");
+    assert.deepEqual(commands(projection, "ledSettings"), [{ ledSettings: { isEnabled: false } }], "and commands the shared light once");
   });
 
   test("with the doorbell's status light option off, neither camera carries the status light and a write on the package camera commands nothing", async () => {
@@ -1288,7 +1282,7 @@ describe("a doorbell's package camera and its status light", () => {
     tierController(packageCamera).changeOperatingMode({ field: "operatingModeIndicator", reason: "write", value: false });
     await settle();
 
-    assert.deepEqual(ledCommands(projection), [], "a write commands nothing");
+    assert.deepEqual(commands(projection, "ledSettings"), [], "a write commands nothing");
   });
 
   test("a package camera that falls back to the single-tier camera stack sheds the status light an earlier run left on its operating-mode service", async () => {
@@ -1365,6 +1359,149 @@ describe("a camera on HAP-NodeJS's own multi-tier camera stack", () => {
       await assert.doesNotReject(triggerSet(indicator, !before), label + ": and a write is taken while it is available");
     }
   });
+
+  /* Build a camera that reports a status light on HAP-NodeJS's own stack, its light as a row gives it and the status light option as a row gives it, and read the
+   * camera-wide service its controller's registration stood and the real controller behind it. With the option off, the camera's own operating-mode service carries
+   * no status light, which leaves the camera-wide service's the light's only setting.
+   */
+  async function buildStatusLight(options: { lightOn: boolean; optionOn: boolean }): Promise<BuiltCamera & { controller: ProtectTierDelegate["controller"];
+    indicator: Characteristic; }> {
+
+    const built = await buildCamera({ codec: "h265", featureFlags: { hasLedStatus: true }, production: true,
+      seed: ({ id, store }) => {
+
+        const config = store.snapshot().cameras.get(id);
+
+        assert.ok(config, "the store holds the camera's record");
+        store.pushCameraPatch(id, { ledSettings: { ...config.ledSettings, isEnabled: options.lightOn } });
+      }, stack: "installed", userOptions: options.optionOn ? [] : ["Disable.Device.StatusLed"] });
+    const { camera } = built;
+    const global = camera.accessory.getService(Service.CameraGlobalOperatingMode);
+
+    assert.ok(camera.usesTierStack && global && (camera.stream instanceof ProtectTierDelegate),
+      "the vacuity guard: the camera stands on the stack, whose controller stood the camera-wide service");
+    assert.equal(camera.accessory.getService(Service.CameraOperatingMode)?.testCharacteristic(Characteristic.CameraOperatingModeIndicator) ?? false, options.optionOn,
+      "the camera's own operating-mode service carries the status light exactly where the option is on");
+
+    return { ...built, controller: camera.stream.controller, indicator: global.getCharacteristic(Characteristic.CameraOperatingModeIndicator) };
+  }
+
+  // The values the real controller told its status light changes with, for one reason, as a row's step raises them.
+  function toldLights(controller: ProtectTierDelegate["controller"], reason: OperatingModeChange["reason"]): boolean[] {
+
+    const told: boolean[] = [];
+
+    controller.on("operating-mode-change", (change: OperatingModeChange) => {
+
+      if((change.field === "operatingModeIndicator") && (change.reason === reason)) {
+
+        told.push(change.value);
+      }
+    });
+
+    return told;
+  }
+
+  test("with the status light option off, a write on the camera-wide service's status light commands nothing and puts the camera's own light back",
+    { skip: REAL_TIER_STACK_SKIP }, async () => {
+
+      const { controller, indicator, projection } = await buildStatusLight({ lightOn: true, optionOn: false });
+      const told = toldLights(controller, "write");
+
+      assert.equal(Boolean(indicator.value), true, "the camera-wide status light reads the camera's light on");
+
+      await triggerSet(indicator, false);
+      await settle();
+
+      assert.deepEqual(told, [false], "the vacuity guard: the controller told HomeKit's write of the light off");
+      assert.equal(Boolean(indicator.value), true, "the camera's own light on is put back");
+      assert.deepEqual(commands(projection, "ledSettings"), [], "and the write commands nothing");
+    });
+
+  test("with the status light option off, the camera-wide service's status light reads the camera's own light from the start and after the controller restores " +
+    "another value", { skip: REAL_TIER_STACK_SKIP }, async () => {
+
+    const { controller, indicator, projection } = await buildStatusLight({ lightOn: false, optionOn: false });
+
+    assert.equal(Boolean(indicator.value), false, "the camera-wide status light reads the camera's light off from the start, over HAP-NodeJS's default of on");
+
+    const state = controller.serialize();
+    const told = toldLights(controller, "restore");
+
+    assert.ok(state?.operatingMode, "the controller saves an operating mode");
+
+    controller.deserialize({ ...state, operatingMode: { ...state.operatingMode, operatingModeIndicator: true } });
+    await settle();
+
+    assert.deepEqual(told, [true], "the vacuity guard: the controller restored the light on");
+    assert.equal(Boolean(indicator.value), false, "the camera's own light off is put back");
+    assert.deepEqual(commands(projection, "ledSettings"), [], "and nothing is commanded");
+  });
+
+  test("with the status light option off, the camera-wide service's status light reads the camera's own light after a factory reset", { skip: REAL_TIER_STACK_SKIP },
+    async () => {
+
+      const { controller, indicator, projection } = await buildStatusLight({ lightOn: false, optionOn: false });
+      const told = toldLights(controller, "reset");
+
+      controller.handleFactoryReset();
+      await settle();
+
+      assert.deepEqual(told, [true], "the vacuity guard: the reset told the light at HAP-NodeJS's default of on");
+      assert.equal(Boolean(indicator.value), false, "the camera's own light off is put back");
+      assert.deepEqual(commands(projection, "ledSettings"), [], "and nothing is commanded");
+    });
+
+  test("with the status light option on, a write on the camera-wide service's status light commands the camera's light, and a refused command puts the light back " +
+    "on each service", { skip: REAL_TIER_STACK_SKIP }, async () => {
+
+    const { camera, indicator, projection } = await buildStatusLight({ lightOn: true, optionOn: true });
+    const own = camera.accessory.getService(Service.CameraOperatingMode)?.getCharacteristic(Characteristic.CameraOperatingModeIndicator);
+    const lights = (): boolean[] => [ Boolean(indicator.value), Boolean(own?.value) ];
+
+    assert.ok(own, "the camera's own operating-mode service carries the status light");
+
+    // The controller refuses the first command, which leaves the camera's light on in its record.
+    projection.updateRejection = new Error("The invented controller refused the command.");
+
+    await triggerSet(indicator, false);
+    await settle();
+
+    assert.deepEqual(commands(projection, "ledSettings"), [{ ledSettings: { isEnabled: false } }], "the write commands the camera's light with its value");
+    assert.deepEqual(lights(), [ true, true ], "and its refusal puts the camera's own light, on, back on each service");
+
+    projection.updateRejection = null;
+
+    await triggerSet(indicator, false);
+    await settle();
+
+    assert.equal(commands(projection, "ledSettings").length, 2, "a second write commands the light as well");
+    assert.deepEqual(lights(), [ false, false ], "and its command taken, each service reads the light written");
+  });
+
+  test("with the doorbell's status light option off, the camera-wide status light of the doorbell and of its package camera each follow the shared light",
+    { skip: REAL_TIER_STACK_SKIP }, async () => {
+
+      const { camera, id, store } = await buildCamera({ channels: [ ...RTSP_CHANNELS, PACKAGE_CHANNEL ], codec: "h265",
+        featureFlags: { hasLedStatus: true, hasPackageCamera: true, isDoorbell: true }, production: true, stack: "installed",
+        userOptions: ["Disable.Device.StatusLed"] });
+      const { packageCamera } = camera;
+      const config = store.snapshot().cameras.get(id);
+
+      assert.ok(packageCamera && config, "the doorbell composed its package camera");
+      assert.deepEqual([ camera, packageCamera ].map((owner) => owner.usesTierStack && (owner.accessory.getService(Service.CameraGlobalOperatingMode) !== undefined)),
+        [ true, true ], "the vacuity guard: the doorbell and its package camera each stand on the stack, with the camera-wide service its controller stood");
+
+      const lights = (): boolean[] => [ camera, packageCamera ].map((owner) => Boolean(owner.accessory.getService(Service.CameraGlobalOperatingMode)?.
+        getCharacteristic(Characteristic.CameraOperatingModeIndicator).value));
+
+      assert.deepEqual(lights(), [ false, false ], "each camera-wide status light reads the shared light off");
+
+      store.pushCameraPatch(id, { ledSettings: { ...config.ledSettings, isEnabled: true } });
+      await settle();
+
+      assert.deepEqual(lights(), [ true, true ], "and the light turning on moves each");
+    });
 
   test("HAP-NodeJS builds a sensor at the defaults, one using the best channel alone with the view and record lists disabled, one serving Medium as the best used, " +
     "one recording a channel alone or viewing one alone, one serving Low alone timeshifted, and one keeping every quality running", { skip: REAL_TIER_STACK_SKIP },
