@@ -841,18 +841,17 @@ describe("camera-family observer reactions and bound read handlers (camera-react
    */
   describe("the doorbell trigger and mute switches on a camera's Doorbell service", () => {
 
-    test("a plain camera with the mute option on but no Doorbell service gains no mute switch and carries no muted state", async () => {
+    test("a plain camera with the mute option on but no Doorbell service gains no mute switch and keeps the muted state the context reset seeds", async () => {
 
-      // The context reset seeds the muted state for the enabled option, so its absence afterward is the gate's own clearing.
       built = await buildCamera({ userOptions: ["Enable.Doorbell.Mute"] });
 
       assert.equal(built.accessory.getService(Service.Doorbell), undefined, "a plain camera without the trigger option carries no Doorbell service");
       assert.equal(built.accessory.getServiceById(Service.Switch, ProtectReservedNames.SWITCH_DOORBELL_MUTE), undefined,
         "no mute switch is created while the camera carries no Doorbell service");
-      assert.equal("doorbellMuted" in built.accessory.context, false, "the muted state is cleared when the mute switch cannot be configured");
+      assert.equal(built.accessory.context.doorbellMuted, false, "the muted state the context reset seeds for the enabled option is kept");
     });
 
-    test("a mute switch already on a camera with no Doorbell service is removed, and the muted state still clears", async () => {
+    test("a mute switch already on a camera with no Doorbell service is removed, and its saved muted state is kept for the switch to read", async () => {
 
       // A mute switch and a saved muted state restored from the accessory cache onto a camera that carries no Doorbell service.
       built = await buildCamera({ seedAccessory: (accessory) => {
@@ -864,7 +863,17 @@ describe("camera-family observer reactions and bound read handlers (camera-react
       assert.equal(built.accessory.getService(Service.Doorbell), undefined, "a plain camera without the trigger option carries no Doorbell service");
       assert.equal(built.accessory.getServiceById(Service.Switch, ProtectReservedNames.SWITCH_DOORBELL_MUTE), undefined,
         "the gate removes a mute switch restored onto a camera that carries no Doorbell service");
-      assert.equal("doorbellMuted" in built.accessory.context, false, "the muted state is cleared when the mute switch cannot be configured");
+      assert.equal(built.accessory.context.doorbellMuted, true, "the saved muted state is kept, which a doorbell Protect reports late stands its switch reading");
+    });
+
+    test("a saved muted state on a camera with the mute option off is dropped by the context reset", async () => {
+
+      built = await buildCamera({ seedAccessory: (accessory) => {
+
+        accessory.context.doorbellMuted = true;
+      } });
+
+      assert.equal("doorbellMuted" in built.accessory.context, false, "the context reset keeps the muted state only under the mute option");
     });
 
     test("a plain camera with the trigger option stands up the Doorbell service ahead of the trigger switch, named after the camera", async () => {

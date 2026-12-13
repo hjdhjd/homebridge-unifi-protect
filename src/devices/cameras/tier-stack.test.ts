@@ -992,6 +992,23 @@ describe("a camera on a host carrying the stack", () => {
 
     assert.equal(persisted.camera.stream?.isRecordingTransmitting, false, "and its first recording is declined");
   });
+
+  // An earlier run with the switch option on turned the switch off, and this run has the option off.
+  test("a camera with the HKSV recording switch option off stands no switch and records, whatever an earlier run persisted for the switch", async () => {
+
+    const { camera } = await buildCamera({ codec: "h265", production: true, seed: ({ accessory }) => void (accessory.context.hksvRecordingDisabled = true),
+      stack: "stand-in" });
+    const { stream } = camera;
+
+    assert.ok(stream, "the camera holds its delegate");
+    assert.equal(camera.accessory.getServiceById(Service.Switch, ProtectReservedNames.SWITCH_HKSV_RECORDING), undefined, "no switch stands with the option off");
+    assert.deepEqual([ camera.accessory.context.hksvRecordingDisabled, camera.hksvRecordingSignal.aborted ], [ undefined, false ],
+      "the switch's persisted state is dropped, and the recording signal is live");
+
+    tierController(camera).startRecording({ streamId: 1 });
+
+    assert.equal(stream.isRecordingTransmitting, true, "and a recording starts");
+  });
 });
 
 describe("a camera on the stack whose adoption moves", () => {

@@ -1184,8 +1184,11 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
   // Configure a switch to mute doorbell ring events in HomeKit.
   private configureDoorbellMuteSwitch(): boolean {
 
-    // Validate whether we should have this service enabled, adding the switch to the camera if needed. The mute switch exists only beside a Doorbell service, so the
-    // verdict removes it from a camera that carries none, and a camera without the switch holds no muted state.
+    /* Validate whether we should have this service enabled, adding the switch to the camera if needed. The mute switch exists only beside a Doorbell service, and the
+     * verdict removes it from a camera that carries none. A camera with the mute option on keeps its saved muted state while it carries no Doorbell service, which the
+     * switch reads as it stands once the camera does, a doorbell Protect reports late among the ways it does. A camera with the option off has no state to keep, since
+     * the context reset keeps the muted state only under that option.
+     */
     const hasDoorbell = !!this.accessory.getService(this.hap.Service.Doorbell);
 
     if(hasDoorbell) {
@@ -1197,8 +1200,6 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
       validate: this.hasFeature("Doorbell.Mute") && hasDoorbell });
 
     if(!service) {
-
-      delete this.accessory.context.doorbellMuted;
 
       return false;
     }
@@ -2008,10 +2009,12 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     const { service } = this.validService({ serviceType: this.hap.Service.Switch, subtype: ProtectReservedNames.SWITCH_HKSV_RECORDING, suffix: " HKSV Recording",
       validate: this.hasFeature("Video.HKSV.Recording.Switch") && this.isHksvCapable });
 
+    /* A camera with the switch option on that cannot back HomeKit Secure Video yet keeps the switch's persisted state, which the switch reads as it stands once the
+     * camera can, a motion report Protect makes late among the ways it does. A camera with the option off has no state to keep, since the context reset keeps the
+     * switch's state only under that option, which leaves recording allowed. The signal follows whatever state is kept.
+     */
     if(!service) {
 
-      // Remove our stateful context since it's unneeded, which leaves recording allowed.
-      delete this.accessory.context.hksvRecordingDisabled;
       this.#alignHksvRecording();
 
       return false;

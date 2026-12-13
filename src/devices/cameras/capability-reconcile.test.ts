@@ -1660,12 +1660,17 @@ describe("the camera capability reconcile - HomeKit Secure Video eligibility", (
     store: TestStateStore;
   }
 
-  // Build a real camera from a config and settle it. The harness controller is captured by buildTestNvr for the suite's drain.
-  const build = async (options: { cameraConfig: ProtectCameraConfig; mqtt?: boolean; userOptions?: string[] }): Promise<EligibilityCamera> => {
+  // Build a real camera from a config and settle it. The harness controller is captured by buildTestNvr for the suite's drain. A row that needs the context a restart
+  // restores from the accessory cache seeds it before the camera is built.
+  const build = async (options: { cameraConfig: ProtectCameraConfig; mqtt?: boolean; seedAccessory?: (accessory: TestProtectAccessory) => void;
+    userOptions?: string[]; }): Promise<EligibilityCamera> => {
 
     const store = new TestStateStore(makeProtectState({ cameras: [options.cameraConfig] }));
     const harness = buildTestNvr({ mqtt: options.mqtt, store, userOptions: options.userOptions });
     const accessory = makeTestAccessory("Test Camera", options.cameraConfig.mac);
+
+    options.seedAccessory?.(accessory);
+
     const camera = construct(harness.nvr, accessory, new TestCameraProjection(options.cameraConfig.id, store));
 
     await settle();
@@ -2109,6 +2114,35 @@ describe("the camera capability reconcile - HomeKit Secure Video eligibility", (
 
       assert.ok(service, "the gain created the recording switch");
       assert.equal(service.getCharacteristic(Characteristic.On).value, true, "the new switch reads recording enabled");
+    } finally {
+
+      camera.cleanup();
+    }
+  });
+
+  // A restart restores a switch an earlier run turned off. The camera cannot back HKSV at its setup, which stands no switch, and Protect's motion report arrives
+  // later.
+  test("a recording switch persisted off on a camera that cannot back HKSV yet keeps its state, and the gain creates the switch reading off", async () => {
+
+    const cameraConfig = makeCameraConfig({ channels: G2_PRO_CHANNELS, featureFlags: { hasMotionDetection: false } });
+    const { accessory, camera, store } = await build({ cameraConfig, seedAccessory: (seeded) => void (seeded.context.hksvRecordingDisabled = true),
+      userOptions: ["Enable.Video.HKSV.Recording.Switch"] });
+
+    try {
+
+      assert.equal(recordingSwitch(accessory), undefined, "the vacuity guard: no recording switch stands while the camera cannot back HKSV");
+      assert.deepEqual([ accessory.context.hksvRecordingDisabled, camera.hksvRecordingSignal.aborted ], [ true, true ],
+        "the switch's persisted state is kept, and the recording signal follows it");
+
+      store.pushCameraFeatureFlags(cameraConfig.id, { hasMotionDetection: true });
+
+      await settle();
+
+      const service = recordingSwitch(accessory);
+
+      assert.ok(service, "the gain created the recording switch");
+      assert.equal(service.getCharacteristic(Characteristic.On).value, false, "the new switch reads recording disabled, as an earlier run left it");
+      assert.equal(camera.hksvRecordingSignal.aborted, true, "and the recording signal stays aborted");
     } finally {
 
       camera.cleanup();
