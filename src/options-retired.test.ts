@@ -499,15 +499,15 @@ describe("the plate translation", () => {
   });
 });
 
-/* The keep-running list, the on-demand toggle and the recording quality a camera streaming natively once read are retired with nothing carried over: every entry
- * addressing one leaves, at boot and in the durable migration, and is named for the startup line, while every other entry stays exactly as written and where it
- * stood. The boot view names the dropped entries after the plate entries and ahead of the families' own.
+/* The keep-running list, the on-demand toggle, the available list and the recording quality a camera streaming natively once read are retired with nothing
+ * carried over: every entry addressing one leaves, at boot and in the durable migration, and is named for the startup line, while every other entry stays exactly
+ * as written and where it stood. The boot view names the dropped entries after the plate entries and ahead of the families' own.
  */
 describe("the dropped native streaming options", () => {
 
   // Every spelling the engine reads as addressing a dropped option, in the canonical grammar or the retired dot form and at any scope, Enable or Disable.
-  test("each entry addressing the keep-running list, the on-demand toggle or the recording quality leaves the boot view, the entries around it keep their places, " +
-    "and it is named", () => {
+  test("each entry addressing the keep-running list, the on-demand toggle, the available list or the recording quality leaves the boot view, the entries around it " +
+    "keep their places, and it is named", () => {
 
     const shapes = [ "Enable.Video.Stream.AlwaysOn", "Enable.Video.Stream.AlwaysOn=Low", "enable.video.stream.alwayson=high,low", "Enable.Video.Stream.AlwaysOn=",
       "Enable.Video.Stream.AlwaysOn." + CAMERA + "=Low", "Enable.Video.Stream.AlwaysOn." + CAMERA, "Enable.Video.Stream.AlwaysOn." + CAMERA + "=",
@@ -517,7 +517,12 @@ describe("the dropped native streaming options", () => {
       "Enable.Video.HKSV.Recording.Quality=Low", "enable.video.hksv.recording.quality=medium", "Enable.Video.HKSV.Recording.Quality=",
       "Enable.Video.HKSV.Recording.Quality." + CAMERA + "=Medium", "Enable.Video.HKSV.Recording.Quality." + CAMERA, "Enable.Video.HKSV.Recording.Quality." + CAMERA + "=",
       "Enable.Video.HKSV.Recording.Quality.High", "Enable.Video.HKSV.Recording.Quality." + CAMERA + ".Low", "Disable.Video.HKSV.Recording.Quality",
-      "Disable.Video.HKSV.Recording.Quality." + CAMERA, "DISABLE.video.hksv.recording.quality." + CAMERA.toLowerCase() ];
+      "Disable.Video.HKSV.Recording.Quality." + CAMERA, "DISABLE.video.hksv.recording.quality." + CAMERA.toLowerCase(), "Enable.Video.Stream.Available",
+      "Enable.Video.Stream.Available=Low", "enable.video.stream.available=high,low", "Enable.Video.Stream.Available=", "Enable.Video.Stream.Available." + CAMERA + "=Low",
+      "Enable.Video.Stream.Available." + CAMERA, "Enable.Video.Stream.Available." + CAMERA + "=", "Enable.Video.Stream.Available.High",
+      "Enable.Video.Stream.Available." + CAMERA + ".High,Low", "Enable.Video.Stream.Available." + CONTROLLER + "=Medium", "Enable.Video.Stream.Available." + CONTROLLER,
+      "Disable.Video.Stream.Available", "Disable.Video.Stream.Available." + CAMERA, "Disable.Video.Stream.Available." + CONTROLLER,
+      "DISABLE.video.stream.available." + CAMERA.toLowerCase() ];
 
     for(const shape of shapes) {
 
@@ -529,16 +534,18 @@ describe("the dropped native streaming options", () => {
     }
   });
 
-  // An entry for another option whose name shares a stretch of a retired name is no entry for it, the surviving timeshift list's and recording switch's own among
-  // them, and a retired family's entry beside them still reaches its family, which composes its pin.
+  // An entry for another option whose name shares a stretch of a retired name is no entry for it, the surviving view, record and timeshift lists' and recording
+  // switch's own among them, and a retired family's entry beside them still reaches its family, which composes its pin.
   test("an entry for another option that looks like a retired name stays exactly as written", () => {
 
     const translation = translateRetiredOptions([ "Enable.Video.Stream.AlwaysOnX", "Enable.Video.Stream.Timeshift=Low", "Enable.Video.Timeshift.Only.High",
-      "Enable.Video.HKSV.Recording.Switch", "Disable.Video.HKSV.Recording.Switch." + CAMERA, "Enable.Video.HKSV.Recording.QualityX=Low" ]);
+      "Enable.Video.HKSV.Recording.Switch", "Disable.Video.HKSV.Recording.Switch." + CAMERA, "Enable.Video.HKSV.Recording.QualityX=Low", "Enable.Video.Stream.View=Low",
+      "Enable.Video.Stream.Record." + CAMERA + "=High", "Disable.Video.Stream.View." + CONTROLLER, "Enable.Video.Stream.AvailableX=Low" ]);
 
     assert.deepEqual(translation.configuredOptions, [ "Enable.Video.Stream.AlwaysOnX", "Enable.Video.Stream.Timeshift=Low", "Enable.Video.HKSV.Recording.Switch",
-      "Disable.Video.HKSV.Recording.Switch." + CAMERA, "Enable.Video.HKSV.Recording.QualityX=Low", "Enable.Video.Timeshift.Only=High" ],
-    "the look-alikes stand in place, and the retired timeshift pin composes through its family");
+      "Disable.Video.HKSV.Recording.Switch." + CAMERA, "Enable.Video.HKSV.Recording.QualityX=Low", "Enable.Video.Stream.View=Low",
+      "Enable.Video.Stream.Record." + CAMERA + "=High", "Disable.Video.Stream.View." + CONTROLLER, "Enable.Video.Stream.AvailableX=Low",
+      "Enable.Video.Timeshift.Only=High" ], "the look-alikes stand in place, and the retired timeshift pin composes through its family");
     assert.deepEqual(translation.translated, ["Enable.Video.Timeshift.Only.High"], "only the family's entry is named, by its family");
   });
 
@@ -558,10 +565,11 @@ describe("the dropped native streaming options", () => {
   test("the durable migration drops the entries on the topology-free pass, and the settings page's patch commits the result", () => {
 
     const migration = migrateRetiredOptions({ configuredOptions: [ "Enable.Video.Stream.AlwaysOn." + CAMERA + "=Low", "Enable.Video.Rtsp.Only=High",
-      "Disable.Video.HKSV.OnDemand." + CAMERA, "Enable.Video.HKSV.Recording.Quality." + CAMERA + "=Medium", "Enable.Video.HKSV.Recording.Switch." + CAMERA ] });
+      "Disable.Video.HKSV.OnDemand." + CAMERA, "Enable.Video.HKSV.Recording.Quality." + CAMERA + "=Medium", "Enable.Video.HKSV.Recording.Switch." + CAMERA,
+      "Enable.Video.Stream.Available." + CAMERA + "=Low", "Disable.Video.Stream.Available." + CONTROLLER, "Enable.Video.Stream.Record." + CAMERA + "=Low" ] });
 
-    assert.deepEqual(migration.configuredOptions, [ "Enable.Video.Rtsp.Only=High", "Enable.Video.HKSV.Recording.Switch." + CAMERA ],
-      "the scoped entries leave, and the canonical pin and the recording switch stand");
+    assert.deepEqual(migration.configuredOptions, [ "Enable.Video.Rtsp.Only=High", "Enable.Video.HKSV.Recording.Switch." + CAMERA,
+      "Enable.Video.Stream.Record." + CAMERA + "=Low" ], "the scoped entries leave, and the canonical pin, the recording switch and the record list stand");
     assert.equal(migration.remaining, false, "nothing is left for a later pass");
 
     const composed = composeMigrationPatch({ migratePatch: null, platformOptions: [ "Enable.Video.HKSV.OnDemand", "Enable.Video.Stream.Timeshift=Low",

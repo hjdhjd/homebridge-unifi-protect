@@ -12,7 +12,7 @@
  * Every camera, channel and stream here is invented.
  */
 import type { CameraControllerCapabilitiesOptions, CameraProblem, CameraRecordingEnd, CameraRecordingStart, CameraSourceState, CameraVideoQuality, CameraVideoTier,
-  OperatingModeField, TierStream } from "@homebridge/hap-nodejs";
+  CameraVideoTierOptions, OperatingModeField, TierStream } from "@homebridge/hap-nodejs";
 import type { ControllableLivestreamDouble, TestCameraHost } from "./testing.helpers.ts";
 import { DELEGATE_LINES, recordingLength } from "./stream-delegate.ts";
 import { PROTECT_HKSV_PREBUFFER, PROTECT_KEYFRAME_STALE_AGE, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS,
@@ -25,7 +25,7 @@ import type { TestClock, TestLogEntry } from "homebridge-plugin-utils/testing";
 import type { TestTierController, TestTierHost } from "../testing.helpers.ts";
 import { afterEach, describe, test } from "node:test";
 import { expectAt, formatLogEntry, logCount, settle } from "homebridge-plugin-utils/testing";
-import { makeControllableLivestreamDouble, makeKeyframeFragment, makeMediaSegment, makeTestCameraHost } from "./testing.helpers.ts";
+import { makeControllableLivestreamDouble, makeKeyframeFragment, makeMediaSegment, makeTestCameraHost, makeTierSelection } from "./testing.helpers.ts";
 import type { AdvertisedStreams } from "../devices/cameras/camera.ts";
 import { HDSProtocolSpecificErrorReason } from "homebridge-plugin-utils";
 import type { Nullable } from "homebridge-plugin-utils";
@@ -47,9 +47,12 @@ const CHANNELS: ProtectCameraChannelConfig[] = [
   { ...makeChannel({ fps: 15, height: 360, id: 2, name: "Low", width: 640 }), bitrate: 300000 }
 ];
 
-// The catalog's default offer with the timeshift list naming High, the best channel, which keeps High running, buffered and served, with the prebuffer stated, and
-// records Medium and Low on demand. A row about a camera buffering its served tier stands it in place of the catalog's default selection, which keeps nothing running.
-const TIMESHIFTED: TierSelection = { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: ["HIGH"] };
+// Every quality viewed and recorded with the timeshift list naming High, the best channel, which keeps High running, buffered and served, with the prebuffer stated,
+// and records Medium and Low on demand. A row about a camera buffering its served tier stands it in place of the host's default selection, which keeps nothing running.
+const TIMESHIFTED: TierSelection = makeTierSelection({ timeshift: ["HIGH"] });
+
+// Every quality viewed and recorded with the timeshift list naming Low alone, which buffers and serves Low and records High and Medium on demand.
+const LOW_SERVED: TierSelection = makeTierSelection({ timeshift: ["LOW"] });
 
 // The opening every acknowledgment of recording carries, in the owner's words, which a row counts acknowledgments by, and the film frames that lead each buffered
 // tier it names.
@@ -134,6 +137,16 @@ function makeHost(options: { channels?: ProtectCameraChannelConfig[]; features?:
 
   return { abort, clock, derived: { audioFormat: null, probe: null, profiles, resolutions: profiles.map(({ resolution }) => resolution) }, host, logEntries, nvr,
     tier };
+}
+
+// Each tier of the sensor a stand-in controller was built with, in the sensor's order: its identifier, its use, and each supply mark it states. Each tier is read
+// through every member a tier states, since a tier read as the union narrows to never inside a check of a member its use refuses.
+function sensorUses(control: TestTierController): Pick<CameraVideoTierOptions, "id" | "keepRunning" | "recordOnDemand" | "use">[] {
+
+  const tiers: readonly CameraVideoTierOptions[] = control.options?.cameraCapabilities.videoSensors[0]?.tiers ?? [];
+
+  return tiers.map(({ id, keepRunning, recordOnDemand, use }) => ({ id, ...((keepRunning === undefined) ? {} : { keepRunning }),
+    ...((recordOnDemand === undefined) ? {} : { recordOnDemand }), use }));
 }
 
 // Build the real tier delegate over a fresh stand-in host, installed as the host's stream as the camera installs it.
@@ -256,13 +269,14 @@ describe("the tier delegate's construction", () => {
     const recording = options?.cameraCapabilities.recording;
 
     assert.ok(options && (recording !== undefined) && (recording !== false), "the controller was built for the stack, with recording options");
-    assert.equal("mode" in recording, false, "which name no recording mode, HAP-NodeJS reading each tier's supply from its tiers and the prebuffer");
+    assert.deepEqual([ "mode" in recording, "tiers" in recording ], [ false, false ],
+      "which name no recording mode and no tiers, HAP-NodeJS reading each tier's use and supply from the sensor's tiers and the prebuffer");
     assert.equal(tier.problemSubscribers(host.accessory.UUID), 1, "the problems channel holds the delegate's subscription");
     assert.equal(options.cameraCapabilities.streaming.delegate, delegate, "the stack streams through the delegate");
     assert.deepEqual(options.cameraCapabilities.videoSensors[0]?.tiers.map(({ id }) => id), [ 0, 1, 2 ], "one tier for each channel, ranked by size");
     assert.deepEqual(options.cameraCapabilities.videoSensors.map(({ uuid }) => uuid), [recording.sensorUUID], "the recording options name the camera's sensor");
-    assert.deepEqual(recording.tiers, [ { id: 0 }, { id: 1, onDemand: true }, { id: 2, onDemand: true } ],
-      "and every tier, the timeshifted High buffered and Medium and Low on demand");
+    assert.deepEqual(sensorUses(control), [ { id: 0, keepRunning: true, use: "both" }, { id: 1, recordOnDemand: true, use: "both" },
+      { id: 2, recordOnDemand: true, use: "both" } ], "and every tier is viewed and recorded, the timeshifted High kept running and buffered, Medium and Low on demand");
     assert.equal(recording.prebuffer, PROTECT_HKSV_PREBUFFER, "a recording reaches back the stack's prebuffer on a buffered tier");
     assert.equal(PROTECT_HKSV_PREBUFFER, 5000, "which is HAP-NodeJS's own default");
     assert.equal(options.sensors?.motion, host.accessory.getService(tier.hap.Service.MotionSensor), "the stack holds the accessory's motion sensor");
@@ -344,42 +358,82 @@ describe("the tier delegate's construction", () => {
     context.abort.abort();
   });
 
-  /* The stand-in settles the tiers a camera records from its recording option as HAP-NodeJS does: the tiers the option names, or every tier of the sensor where it
-   * names none, refusing a sensor with no tier and two recorded tiers of one quality with a TypeError. Each demand reads recorded exactly where the camera records its
-   * tier, and its reason is kept running for a buffered recorded tier and a tier marked to keep running, a recording's for a recorded tier on demand, and a view's
-   * otherwise, though the delegate reads no demand's reason.
+  /* The stand-in settles the tiers a camera records as HAP-NodeJS does, each tier whose use is 'both' or 'record', a tier stating none taken as 'both', and refuses
+   * each sensor HAP-NodeJS refuses with HAP-NodeJS's own TypeError, written out here as HAP-NodeJS's source words it, in the order HAP-NodeJS reads them: a sensor
+   * with no tier, a keepRunning on a tier recorded alone and a recordOnDemand on a tier viewed alone, a sensor whose every tier is recorded alone, a sensor whose
+   * every tier is viewed alone, two recorded tiers of one quality, and then a camera with no motion sensor. Each demand carries its tier's use and recordOnDemand as
+   * the camera settled them, and its reason is kept running for a buffered recorded tier and a tier marked to keep running, a recording's for a recorded tier on
+   * demand, and a view's otherwise, though the delegate reads no demand's reason.
    */
-  test("the stand-in records the tiers the option names, or every tier, refuses a sensor with no tier and two recorded tiers of one quality, and reads each " +
-    "demand's reason", () => {
+  test("the stand-in records each tier whose use records it, refuses each sensor HAP-NodeJS refuses in HAP-NodeJS's words and order, and reads each demand's use " +
+    "and reason", () => {
 
     const { api, hap: tierHap } = makeTierHost();
     const { HIGH, LOW, MEDIUM } = tierHap.CameraVideoQuality;
     const delegate = { tierDemandStarted: (): void => undefined } as unknown as CameraControllerCapabilitiesOptions["cameraCapabilities"]["streaming"]["delegate"];
     const motion = new tierHap.Service.MotionSensor("Stand-in Camera");
-    const sensorTier = (id: number, quality: CameraVideoQuality, keepRunning = false): CameraVideoTier => ({ bitrate: 1000, frameRate: 30, height: 720, id, quality,
-      width: 1280, ...(keepRunning ? { keepRunning } : {}) });
-    const build = (tiers: CameraVideoTier[], recording?: CameraControllerCapabilitiesOptions["cameraCapabilities"]["recording"]): TestTierController => {
+    const sensor = "00000000-0000-4000-8000-000000000009";
 
-      const options: CameraControllerCapabilitiesOptions = { cameraCapabilities: { recording, snapshot: async (): Promise<Buffer> => Promise.resolve(Buffer.alloc(0)),
-        streaming: { delegate }, videoSensors: [{ audio: { bitrate: 64 }, dimensions: { height: 720, width: 1280 }, intent: tierHap.CameraSensorIntent.MAIN, tiers,
-          uuid: "00000000-0000-4000-8000-000000000009" }] }, sensors: { motion } };
+    // A tier states any supply a row gives it, a combination HAP-NodeJS's types refuse among them, which its constructor refuses as an untyped caller's.
+    const sensorTier = (id: number, quality: CameraVideoQuality, supply: Pick<CameraVideoTierOptions, "keepRunning" | "recordOnDemand" | "use"> = {}):
+      CameraVideoTier => ({ bitrate: 1000, frameRate: 30, height: 720, id, quality, width: 1280, ...supply }) as CameraVideoTier;
+    const build = (tiers: CameraVideoTier[], options: { motion?: false; prebuffer?: false } = {}): TestTierController => {
 
-      return new api.hap.CameraController(options) as unknown as TestTierController;
+      const capabilities: CameraControllerCapabilitiesOptions = { cameraCapabilities: { recording: (options.prebuffer === false) ? {} :
+        { prebuffer: PROTECT_HKSV_PREBUFFER }, snapshot: async (): Promise<Buffer> => Promise.resolve(Buffer.alloc(0)), streaming: { delegate },
+      videoSensors: [{ audio: { bitrate: 64 }, dimensions: { height: 720, width: 1280 }, intent: tierHap.CameraSensorIntent.MAIN, tiers, uuid: sensor }] },
+      sensors: (options.motion === false) ? {} : { motion } };
+
+      return new api.hap.CameraController(capabilities) as unknown as TestTierController;
     };
-    const refused = (message: RegExp): { constructor: TypeErrorConstructor; message: RegExp } => ({ constructor: TypeError, message });
+    const refused = (message: string): { constructor: TypeErrorConstructor; message: string } => ({ constructor: TypeError, message });
+    const cases: { label: string; message: string; options?: { motion?: false }; tiers: CameraVideoTier[] }[] = [
 
-    assert.throws(() => build([]), refused(/are missing or empty/), "a sensor with no tier is refused");
-    assert.throws(() => build([ sensorTier(0, HIGH), sensorTier(1, HIGH) ]), refused(/share one quality/), "and so are two tiers of one quality recorded by default");
-    assert.throws(() => build([ sensorTier(0, HIGH), sensorTier(1, HIGH) ], { tiers: [ { id: 0 }, { id: 1 } ] }), refused(/share one quality/),
-      "and two of one quality the option names");
+      { label: "a sensor with no tier", message: "The tiers of the video sensor \"" + sensor + "\" are missing or empty, but each sensor takes at least one.",
+        tiers: [] },
+      { label: "a keepRunning on a tier recorded alone", message: "The tier 0 of the video sensor \"" + sensor + "\" takes no keepRunning, since its use is " +
+        "'record' and no viewer takes it: a prebuffer keeps a recorded tier running.", tiers: [ sensorTier(0, HIGH, { keepRunning: true, use: "record" }),
+        sensorTier(1, MEDIUM) ] },
+      { label: "a recordOnDemand on a tier viewed alone", message: "The tier 1 of the video sensor \"" + sensor + "\" takes no recordOnDemand, since its use is " +
+        "'view' and the camera does not record it.", tiers: [ sensorTier(0, HIGH), sensorTier(1, MEDIUM, { recordOnDemand: true, use: "view" }) ] },
+      { label: "a sensor whose every tier is recorded alone", message: "The video sensor \"" + sensor + "\" offers a viewer no tier, since the use of each of its " +
+        "tiers is 'record', but each sensor offers at least one.", tiers: [ sensorTier(0, HIGH, { use: "record" }), sensorTier(1, MEDIUM, { use: "record" }) ] },
+      { label: "a sensor whose every tier is viewed alone", message: "The video sensor \"" + sensor + "\", which the camera records, gives every tier the use " +
+        "'view', but the camera records at least one: give a tier the use 'both' or 'record', or give the recording option as false.",
+      tiers: [ sensorTier(0, HIGH, { use: "view" }), sensorTier(1, MEDIUM, { use: "view" }) ] },
+      { label: "two recorded tiers of one quality", message: "The video sensor \"" + sensor + "\" records the tiers 0 and 1, which share the quality " +
+        "CameraVideoQuality.HIGH, but a camera records no two tiers of one quality: give the use 'view' to a tier it need not record, or drop one.",
+      tiers: [ sensorTier(0, HIGH), sensorTier(1, HIGH, { use: "record" }), sensorTier(2, HIGH) ] },
+      { label: "a camera with no motion sensor", message: "A camera with the camera capabilities block that records needs a motion sensor in its sensors option, " +
+        "since a hub starts its recordings at motion.", options: { motion: false }, tiers: [sensorTier(0, HIGH)] },
+      { label: "a keepRunning on a tier recorded alone, read ahead of every tier recorded alone", message: "The tier 1 of the video sensor \"" + sensor + "\" takes " +
+        "no keepRunning, since its use is 'record' and no viewer takes it: a prebuffer keeps a recorded tier running.",
+      tiers: [ sensorTier(0, HIGH, { use: "record" }), sensorTier(1, MEDIUM, { keepRunning: true, use: "record" }) ] },
+      { label: "two recorded tiers of one quality, read ahead of the missing motion sensor", message: "The video sensor \"" + sensor + "\" records the tiers 0 " +
+        "and 1, which share the quality CameraVideoQuality.LOW, but a camera records no two tiers of one quality: give the use 'view' to a tier it need not record, " +
+        "or drop one.", options: { motion: false }, tiers: [ sensorTier(0, LOW), sensorTier(1, LOW) ] }
+    ];
 
-    const control = build([ sensorTier(0, HIGH, true), sensorTier(1, HIGH, true), sensorTier(2, MEDIUM), sensorTier(3, LOW) ],
-      { prebuffer: PROTECT_HKSV_PREBUFFER, tiers: [ { id: 0 }, { id: 2, onDemand: true } ] });
+    for(const { label, message, options, tiers } of cases) {
 
-    assert.deepEqual([ 0, 1, 2, 3 ].map((id) => control.demand(id)).map(({ reason, tier: { recorded } }) => [ recorded, reason ]), [ [ true, "keepRunning" ],
-      [ false, "keepRunning" ], [ true, "recording" ], [ false, "view" ] ], "a buffered recorded tier and a marked one are kept running, a recorded tier on demand is " +
-      "a recording's, and every other demand a view's, each recorded exactly where the option names it");
-    assert.deepEqual(build([ sensorTier(0, HIGH), sensorTier(1, MEDIUM) ]).demand(1).tier.recorded, true, "and every tier is recorded where the option names none");
+      assert.throws(() => build(tiers, options), refused(message), label + " is refused in HAP-NodeJS's words");
+    }
+
+    assert.doesNotThrow(() => build([ sensorTier(0, HIGH), sensorTier(1, HIGH, { use: "view" }) ]), "and two tiers of one quality are taken where one is viewed alone");
+
+    const control = build([ sensorTier(0, HIGH, { keepRunning: true, use: "both" }), sensorTier(1, HIGH, { keepRunning: true, use: "view" }),
+      sensorTier(2, MEDIUM, { recordOnDemand: true, use: "both" }), sensorTier(3, LOW, { use: "view" }), sensorTier(4, LOW, { recordOnDemand: true, use: "record" }) ]);
+
+    assert.deepEqual([ 0, 1, 2, 3, 4 ].map((id) => control.demand(id)).map(({ reason, tier: { recordOnDemand, use } }) => [ use, recordOnDemand, reason ]), [
+      [ "both", false, "keepRunning" ], [ "view", false, "keepRunning" ], [ "both", true, "recording" ], [ "view", false, "view" ], [ "record", true, "recording" ] ],
+    "a buffered recorded tier and a marked one are kept running, a tier recorded on demand is a recording's, alone or viewed beside it, and every other demand a " +
+      "view's, each carrying its use and recordOnDemand");
+    assert.deepEqual(build([ sensorTier(0, HIGH), sensorTier(1, MEDIUM) ]).demand(1).tier.use, "both", "a tier stating no use is viewed and recorded");
+
+    const unbuffered = build([sensorTier(0, HIGH)], { prebuffer: false }).demand(0);
+
+    assert.deepEqual([ unbuffered.tier.recordOnDemand, unbuffered.reason ], [ true, "recording" ],
+      "and a recorded tier is on demand where the camera states no prebuffer");
   });
 
   test("a problem reaches the camera's log on a later microtask in HBUP's words at its level, and a snapshot with no source is written at debug", async () => {
@@ -539,16 +593,15 @@ describe("the tier delegate's problem lines", () => {
     test("a " + kind + " problem on a recorded tier other than the served one is written " + lesserForm + ", and on the served tier in HBUP's words", async () => {
 
       const sentence = "The invented " + kind + " problem.";
-      const lowServed: TierSelection = { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: ["LOW"] };
       const translated = [ [ "warn", line ], [ "debug", sentence ] ];
       const onLesser = keepsLevel ? translated : [[ "debug", sentence ]];
 
       assert.deepEqual(await raised({ kind, level: "warning", sensorUUID: "sensor", sentence, tierId: 1 }), onLesser,
         "Medium, recorded on demand beside the served High, writes it " + lesserForm);
       assert.deepEqual(await raised({ kind, level: "warning", sensorUUID: "sensor", sentence, tierId: 0 }), translated, "the served High writes it at its level");
-      assert.deepEqual(await raised({ kind, level: "warning", sensorUUID: "sensor", sentence, tierId: 0 }, lowServed), onLesser,
+      assert.deepEqual(await raised({ kind, level: "warning", sensorUUID: "sensor", sentence, tierId: 0 }, LOW_SERVED), onLesser,
         "with Low served, High writes it " + lesserForm);
-      assert.deepEqual(await raised({ kind, level: "warning", sensorUUID: "sensor", sentence, tierId: 2 }, lowServed), translated,
+      assert.deepEqual(await raised({ kind, level: "warning", sensorUUID: "sensor", sentence, tierId: 2 }, LOW_SERVED), translated,
         "and the served Low writes it at its level");
     });
   }
@@ -565,8 +618,9 @@ describe("the tier delegate's problem lines", () => {
     const recording = capabilities?.recording;
 
     assert.ok(capabilities && (recording !== undefined) && (recording !== false), "the vacuity guard: the controller was built for the stack, with recording options");
-    assert.deepEqual([ capabilities.videoSensors[0]?.tiers.find(({ id }) => id === 0)?.keepRunning, recording.tiers ], [ true, [ { id: 7 }, { id: 2, onDemand: true } ] ],
-      "the vacuity guard: High is kept running, and the camera records the top channel, buffered, and Low on demand, and not High");
+    assert.deepEqual(sensorUses(control), [ { id: 7, keepRunning: true, use: "both" }, { id: 0, keepRunning: true, use: "view" },
+      { id: 2, recordOnDemand: true, use: "both" } ], "the vacuity guard: High is kept running and viewed alone, and the camera records the top channel, buffered, " +
+      "and Low on demand");
 
     const mark = logEntries.length;
 
@@ -1041,7 +1095,7 @@ describe("the tier delegate's demands", () => {
       assert.deepEqual([ urgency(0), urgency(1) ], [ PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS ], "a view from away uses both");
 
       // With Low alone timeshifted, Low is buffered and served, and a recording uses it rather than High.
-      const lowServed = buildDelegate({ selection: { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: ["LOW"] } });
+      const lowServed = buildDelegate({ selection: LOW_SERVED });
 
       demandWithFeed(lowServed, 0);
       demandWithFeed(lowServed, 2);
@@ -1050,6 +1104,34 @@ describe("the tier delegate's demands", () => {
       assert.deepEqual([ 0, 1 ].map((index) => expectAt(lowServed.host.livestreamCalls, index).opts?.urgency?.()), [ PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS,
         PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS ], "a recording uses the served Low, High recorded beside it staying idle");
     });
+
+  /* A tier HomeKit records alone is offered to no viewer, which means a view from away is sent every viewed tier and none recorded alone: its line names the viewed
+   * tiers alone, and it makes each viewed tier urgent while the tier recorded alone stays idle, which a recording of it as the served tier makes urgent.
+   */
+  test("a view from away names and uses the viewed tiers alone, leaving a tier recorded alone idle until a recording uses it", () => {
+
+    const target = buildDelegate({ selection: makeTierSelection({ view: [ "MEDIUM", "LOW" ] }) });
+
+    assert.deepEqual(sensorUses(target.control).map(({ id, use }) => [ id, use ]), [ [ 0, "record" ], [ 1, "both" ], [ 2, "both" ] ],
+      "the vacuity guard: High is recorded alone, and Medium and Low are viewed and recorded");
+
+    demandWithFeed(target, 0);
+    demandWithFeed(target, 1);
+
+    const urgency = (index: number): number | undefined => expectAt(target.host.livestreamCalls, index).opts?.urgency?.();
+
+    target.control.startLiveView({ sessionIdentifier: "away-view", where: "away" });
+
+    assert.deepEqual(lines(target.logEntries, "info", "Streaming remotely"), ["Streaming remotely [HEVC]: Medium, 1.5 Mbps; Low, 300 kbps."],
+      "the view from away names each viewed tier it is sent, and not High");
+    assert.deepEqual([ urgency(0), urgency(1) ], [ PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS ],
+      "it uses Medium, a viewed tier, and leaves High, recorded alone, idle");
+
+    target.control.startRecording({ streamId: 9 });
+
+    assert.deepEqual([ urgency(0), urgency(1) ], [ PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS, PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS ],
+      "and a recording uses High, the served tier, recorded alone");
+  });
 });
 
 /* A third-party camera asks Protect for Opus wherever it has sound to send, exactly as a Ubiquiti camera does, and Protect transcodes the camera's own sound for
@@ -1142,18 +1224,22 @@ describe("the tier delegate's snapshots and keyframes", () => {
     await assert.rejects(target.control.snapshot({ height: 360, width: 640 }), TierSnapshotUnavailableError, "and the snapshot answers nothing");
   });
 
-  // A snapshot's livestream on the stack is the best tier the camera offers, asked as that tier's stream asks for it and with no urgency, so the snapshot shares the
-  // session of the tier while it runs. The best tier offered is the camera's top channel only where its options make that channel available.
-  test("a snapshot's livestream is the best offered tier, asked as that tier's stream asks for it with no urgency, Medium where High is not available", () => {
+  // A snapshot's livestream on the stack is the best tier a viewer is offered, asked as that tier's stream asks for it and with no urgency, which lets the
+  // snapshot share the session of the tier while it runs. The best viewed tier is the camera's top channel only where the camera views it, and a tier recorded alone
+  // is passed over.
+  test("a snapshot's livestream is the best viewed tier, asked as that tier's stream asks for it with no urgency, Medium where High is recorded alone", () => {
 
-    const target = buildDelegate({ selection: { available: [ "MEDIUM", "LOW" ], timeshift: null } });
+    const target = buildDelegate({ selection: makeTierSelection({ view: [ "MEDIUM", "LOW" ] }) });
     const answer = target.delegate.snapshotLivestream();
+
+    assert.deepEqual(sensorUses(target.control).map(({ id, use }) => [ id, use ]), [ [ 0, "record" ], [ 1, "both" ], [ 2, "both" ] ],
+      "the vacuity guard: High is recorded alone, and Medium and Low are viewed and recorded");
 
     demandWithFeed(target, 1);
 
     const { urgency, ...tierAsks } = expectAt(target.host.livestreamCalls, 0, "the best tier's stream").opts ?? {};
 
-    assert.equal(answer?.channelProfile.channel.id, CHANNELS[1]?.id, "the best tier offered, Medium, though the camera's top channel is High");
+    assert.equal(answer?.channelProfile.channel.id, CHANNELS[1]?.id, "the best viewed tier, Medium, though the camera's top channel is High");
     assert.equal(typeof urgency, "function", "the vacuity guard: the tier's stream declares an urgency");
     assert.deepEqual(answer?.options, tierAsks, "asked as the tier's stream asks, without its urgency");
     assert.equal(answer.options.audio, "opus", "the sound the tier's stream asks for, Opus where the camera has a microphone and audio is on");
@@ -1184,7 +1270,7 @@ describe("the tier delegate's snapshots and keyframes", () => {
 
     const keyframe = { age: 500, height: 900, movie: Buffer.from("invented-movie"), width: 1600 };
     const highServed = buildDelegate();
-    const lowServed = buildDelegate({ selection: { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: ["LOW"] } });
+    const lowServed = buildDelegate({ selection: LOW_SERVED });
 
     highServed.control.keyframe = keyframe;
     lowServed.control.keyframe = keyframe;
@@ -1720,9 +1806,9 @@ describe("the tier delegate's recordings", () => {
       assert.equal(logCount(target.logEntries, "info", acknowledgment), 2, "and a later segment writes nothing more");
     });
 
-  test("a selection making Medium the best available channel and keeping it running names Medium first in the acknowledgment, then Low", async () => {
+  test("a selection making Medium the best used channel and keeping it running names Medium first in the acknowledgment, then Low", async () => {
 
-    const target = buildDelegate({ selection: { available: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"] } });
+    const target = buildDelegate({ selection: makeTierSelection({ record: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"], view: [ "MEDIUM", "LOW" ] }) });
 
     switchRecording(target.control, false);
     switchRecording(target.control, true);
@@ -2090,7 +2176,7 @@ describe("the tier delegate's recordings", () => {
     medium.feed.push(segment());
     await settle();
 
-    assert.deepEqual([ medium.stream.tier.recorded, medium.stream.events.length ], [ true, 1 ], "the vacuity guard: the delegate wrote the recorded Medium's segment");
+    assert.deepEqual([ medium.stream.tier.use, medium.stream.events.length ], [ "both", 1 ], "the vacuity guard: the delegate wrote the recorded Medium's segment");
     assert.equal(logCount(target.logEntries, "info", ACKNOWLEDGED), 0, "a recorded tier other than the served one acknowledges nothing as it delivers");
 
     demandWithFeed(target, 0).feed.push(segment());
@@ -2116,7 +2202,7 @@ describe("the tier delegate's recordings", () => {
     low.stream.release();
     await settle();
 
-    assert.deepEqual([ low.stream.tier.recorded, low.stream.events.length ], [ true, 1 ], "the vacuity guard: the delegate wrote the recorded Low's segment");
+    assert.deepEqual([ low.stream.tier.use, low.stream.events.length ], [ "both", 1 ], "the vacuity guard: the delegate wrote the recorded Low's segment");
     assert.equal(logCount(target.logEntries, "info", ACKNOWLEDGED), 0, "Low delivering first and ending acknowledges nothing");
 
     demandWithFeed(target, 0).feed.push(segment());
@@ -2137,10 +2223,10 @@ describe("the tier delegate's recordings", () => {
       "and Low ending again leaves High ready, which recording turning on acknowledges at once");
   });
 
-  // The stack's recording events name every tier the camera records, in the order the recording option names them, and the delegate reads a recording by its stream.
+  // The stack's recording events name every tier the camera records, in the sensor's order, and the delegate reads a recording by its stream.
   test("a recording's start and end name every tier the camera records, and the recording is in flight between them", () => {
 
-    const target = buildDelegate({ selection: { available: [ "MEDIUM", "LOW" ], timeshift: ["LOW"] } });
+    const target = buildDelegate({ selection: makeTierSelection({ record: [ "MEDIUM", "LOW" ], timeshift: ["LOW"] }) });
     const events: [ string, readonly number[] ][] = [];
 
     target.control.on("recording-started", (start: CameraRecordingStart) => events.push([ "started", start.tierIds ]));
@@ -2151,7 +2237,8 @@ describe("the tier delegate's recordings", () => {
 
     target.control.endRecording({ outcome: "ended", segments: 1, streamId: 30 });
 
-    assert.deepEqual(events, [ [ "started", [ 1, 2 ] ], [ "ended", [ 1, 2 ] ] ], "each event names Medium and Low, the tiers the camera records");
+    assert.deepEqual(events, [ [ "started", [ 1, 2 ] ], [ "ended", [ 1, 2 ] ] ],
+      "each event names Medium and Low, the tiers the camera records, and not High, viewed alone");
     assert.equal(target.delegate.isRecordingTransmitting, false, "and its end releases it");
   });
 
@@ -2184,13 +2271,13 @@ describe("the tier delegate's recordings", () => {
  */
 describe("the tier delegate recording on demand", () => {
 
-  // The catalog's default selection, every quality available and the timeshift option off, which keeps nothing running and records every tier on demand.
-  const ON_DEMAND: TierSelection = { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: null };
+  // Every quality viewed and recorded with the timeshift option off, which keeps nothing running and records every tier on demand.
+  const ON_DEMAND: TierSelection = makeTierSelection();
 
   // The acknowledgment a camera recording on demand writes at the defaults, every recorded tier named and none marked.
   const ACKNOWLEDGMENT = ACKNOWLEDGED + "1920x1080@30fps (High, 4 Mbps), 1280x720@25fps (Medium, 1.5 Mbps), 640x360@15fps (Low, 300 kbps).";
 
-  test("the recording option names every tier on demand and no prebuffer, with the sensor and the recording switch as on every camera, and no tier is kept running",
+  test("every tier records on demand with no prebuffer stated, the sensor and the recording switch as on every camera, and no tier is kept running",
     () => {
 
       const { control, host } = buildDelegate({ selection: ON_DEMAND });
@@ -2198,12 +2285,10 @@ describe("the tier delegate recording on demand", () => {
       const recording = capabilities?.recording;
 
       assert.ok(capabilities && (recording !== undefined) && (recording !== false), "the controller was built for the stack, with recording options");
-      assert.deepEqual(recording.tiers, [ { id: 0, onDemand: true }, { id: 1, onDemand: true }, { id: 2, onDemand: true } ],
-        "the recording option names every tier on demand");
-      assert.deepEqual([ "mode" in recording, "prebuffer" in recording ], [ false, false ], "and carries no mode and no prebuffer");
+      assert.deepEqual(sensorUses(control), [ { id: 0, recordOnDemand: true, use: "both" }, { id: 1, recordOnDemand: true, use: "both" },
+        { id: 2, recordOnDemand: true, use: "both" } ], "every tier is viewed and recorded on demand, and no tier is marked to keep running, the served one among them");
+      assert.deepEqual([ "mode" in recording, "prebuffer" in recording ], [ false, false ], "and the recording option carries no mode and no prebuffer");
       assert.deepEqual(capabilities.videoSensors.map(({ uuid }) => uuid), [recording.sensorUUID], "it names the camera's sensor");
-      assert.deepEqual(capabilities.videoSensors[0]?.tiers.map(({ keepRunning }) => keepRunning), [ undefined, undefined, undefined ],
-        "no tier is marked to keep running, the served one among them");
 
       const shouldRecord = recording.shouldRecord;
 
@@ -2220,9 +2305,9 @@ describe("the tier delegate recording on demand", () => {
 
   /* The delegate reads every tier's supply and the served tier from the description it builds the controller with, which the timeshift list decides: each
    * timeshifted tier is buffered and kept running, every other tier is on demand, and the served tier is the best buffered one, or the best where none is. The
-   * recording option and the tiers HAP-NodeJS keeps running therefore always agree, the prebuffer is stated exactly where a tier is buffered, and the acknowledgment
-   * names every recorded tier, the served one first, each led by the film frames exactly where it is buffered: written at once where the served tier is on demand,
-   * and once the served stream delivers where it is buffered. Low alone timeshifted serves Low, though High and Medium are recorded too.
+   * sensor's supply marks and the tiers HAP-NodeJS keeps running therefore always agree, the prebuffer is stated exactly where a tier is buffered, and the
+   * acknowledgment names every recorded tier, the served one first, each led by the film frames exactly where it is buffered: written at once where the served tier
+   * is on demand, and once the served stream delivers where it is buffered. Low alone timeshifted serves Low, though High and Medium are recorded too.
    */
   test("a camera records every tier, buffering each the timeshift list names with the prebuffer, and acknowledges each, marked where it is buffered",
     async () => {
@@ -2234,31 +2319,27 @@ describe("the tier delegate recording on demand", () => {
       const LOW_OVER_MEDIUM_ACKNOWLEDGMENT = ACKNOWLEDGED + MARK + "640x360@15fps (Low, 300 kbps), 1280x720@25fps (Medium, 1.5 Mbps).";
       const cases: { buffered: number[]; label: string; line: string; recorded: number[]; selection: TierSelection; servedId: number }[] = [
 
-        { buffered: [], label: "the timeshift option off", line: ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: { available: every, timeshift: null }, servedId: 0 },
-        { buffered: [], label: "an emptied timeshift list", line: ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: { available: every, timeshift: [] }, servedId: 0 },
-        { buffered: [0], label: "High listed", line: TIMESHIFTED_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: { available: every, timeshift: ["HIGH"] },
+        { buffered: [], label: "the timeshift option off", line: ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: makeTierSelection(), servedId: 0 },
+        { buffered: [], label: "an emptied timeshift list", line: ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: makeTierSelection({ timeshift: [] }), servedId: 0 },
+        { buffered: [0], label: "High listed", line: TIMESHIFTED_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: TIMESHIFTED, servedId: 0 },
+        { buffered: [2], label: "Low alone listed", line: LOW_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: LOW_SERVED, servedId: 2 },
+        { buffered: [ 0, 1, 2 ], label: "every quality listed", line: EVERY_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: makeTierSelection({ timeshift: every }),
           servedId: 0 },
-        { buffered: [2], label: "Low alone listed", line: LOW_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ], selection: { available: every, timeshift: ["LOW"] }, servedId: 2 },
-        { buffered: [ 0, 1, 2 ], label: "every quality listed", line: EVERY_ACKNOWLEDGMENT, recorded: [ 0, 1, 2 ],
-          selection: { available: every, timeshift: every }, servedId: 0 },
-        { buffered: [1], label: "Medium the best available and listed", line: MEDIUM_ACKNOWLEDGMENT,
-          recorded: [ 1, 2 ], selection: { available: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"] }, servedId: 1 },
-        { buffered: [2], label: "Medium the best available and Low listed", line: LOW_OVER_MEDIUM_ACKNOWLEDGMENT, recorded: [ 1, 2 ],
-          selection: { available: [ "MEDIUM", "LOW" ], timeshift: ["LOW"] }, servedId: 2 }
+        { buffered: [1], label: "Medium the best used and listed", line: MEDIUM_ACKNOWLEDGMENT, recorded: [ 1, 2 ],
+          selection: makeTierSelection({ record: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"], view: [ "MEDIUM", "LOW" ] }), servedId: 1 },
+        { buffered: [2], label: "Medium the best used and Low listed", line: LOW_OVER_MEDIUM_ACKNOWLEDGMENT, recorded: [ 1, 2 ],
+          selection: makeTierSelection({ record: [ "MEDIUM", "LOW" ], timeshift: ["LOW"], view: [ "MEDIUM", "LOW" ] }), servedId: 2 }
       ];
 
       for(const { buffered, label, line, recorded, selection, servedId } of cases) {
 
         const target = buildDelegate({ selection });
-        const capabilities = target.control.options?.cameraCapabilities;
-        const recording = capabilities?.recording;
-        const tiers = capabilities?.videoSensors[0]?.tiers ?? [];
+        const recording = target.control.options?.cameraCapabilities.recording;
 
         assert.ok((recording !== undefined) && (recording !== false), label + ": the vacuity guard: the controller was built with recording options");
-        assert.deepEqual(recording.tiers, recorded.map((id) => (buffered.includes(id) ? { id } : { id, onDemand: true })),
-          label + ": the recording option names each recorded tier, each timeshifted one buffered and every other on demand");
-        assert.deepEqual(tiers.filter(({ keepRunning }) => keepRunning === true).map(({ id }) => id), buffered,
-          label + ": the buffered tiers alone are marked to keep running");
+        assert.deepEqual(sensorUses(target.control), recorded.map((id) => (buffered.includes(id) ? { id, keepRunning: true, use: "both" } :
+          { id, recordOnDemand: true, use: "both" })), label + ": every tier is viewed and recorded, each timeshifted one kept running and buffered and every other " +
+          "on demand");
         assert.equal(recording.prebuffer, (buffered.length > 0) ? PROTECT_HKSV_PREBUFFER : undefined,
           label + ": the prebuffer is stated exactly where a tier is buffered");
         assert.equal("mode" in recording, false, label + ": and no mode is named");
@@ -2366,7 +2447,7 @@ describe("the tier delegate recording on demand", () => {
       feed.push(segment());
       await settle();
 
-      assert.deepEqual([ stream.tier.recorded, stream.events.length ], [ true, 1 ], "the vacuity guard: the delegate wrote the served tier's segment");
+      assert.deepEqual([ stream.tier.use, stream.events.length ], [ "both", 1 ], "the vacuity guard: the delegate wrote the served tier's segment");
       assert.equal(lines(target.logEntries, "info", "HKSV: ").length, 0, "and the segment writes neither line");
 
       target.nvr.client.connection.isHealthy = true;
@@ -2943,17 +3024,17 @@ describe("the tier delegate on HAP-NodeJS's own multi-tier camera stack", () => 
     abort.abort();
   });
 
-  /* HAP-NodeJS records the tiers its recording option names, reading no mark on a tier, and marks each recorded on every stream of it the delegate is handed. The
+  /* HAP-NodeJS records each tier whose use is 'both' or 'record', and hands each stream of a tier to the delegate stating its use as the camera settled it. The
    * accessory here is never published, which leaves the camera out of service, and the row hands the controller a published context itself, as HAP's accessory hands
    * one at its publish, which brings the camera into service and raises each tier HAP-NodeJS keeps running.
    */
-  test("the real controller takes the tiers a selection making Medium the best available names, buffers Medium and keeps it running where the timeshift list " +
-    "names it, and hands its stream to the delegate marked recorded", { skip: REAL_TIER_STACK_SKIP }, async () => {
+  test("the real controller takes a sensor whose best used tier is Medium, buffers Medium and keeps it running where the timeshift list names it, and hands its " +
+    "stream to the delegate stating its use", { skip: REAL_TIER_STACK_SKIP }, async () => {
 
     const { accessory, controller: abort, host } = makeTestCameraHost();
 
     accessory.addService(new hap.Service.MotionSensor("Real Camera"));
-    host.hints.tierSelection = { available: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"] };
+    host.hints.tierSelection = makeTierSelection({ record: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"], view: [ "MEDIUM", "LOW" ] });
     host.ufp = makeCameraConfig({ channels: CHANNELS, featureFlags: { hasMic: true }, videoCodec: "h265" });
     host.videoCodecName = "HEVC";
 
@@ -2977,8 +3058,8 @@ describe("the tier delegate on HAP-NodeJS's own multi-tier camera stack", () => 
     delegate.controller.handleAccessoryContext({ accessoryInformation: information, accessoryUUID: accessory.UUID, published: true });
     await settle();
 
-    assert.deepEqual(demanded.map(({ tier: { id, recorded } }) => ({ id, recorded })), [{ id: 1, recorded: true }],
-      "the controller took the option naming Medium buffered, the one tier it keeps running, and hands its stream marked recorded");
+    assert.deepEqual(demanded.map(({ tier: { id, recordOnDemand, use } }) => ({ id, recordOnDemand, use })), [{ id: 1, recordOnDemand: false, use: "both" }],
+      "the controller took Medium buffered, the one tier it keeps running, and hands its stream viewed and recorded");
     assert.deepEqual(settledRecording(delegate.controller), { prebuffers: [ [ 1, PROTECT_HKSV_PREBUFFER ], [ 2, 0 ] ], served: 1, tierIds: [ 1, 2 ] },
       "it records Medium buffered and Low on demand, and serves Medium");
     assert.equal(expectAt(host.livestreamCalls, 0, "the delegate opened the tier's livestream").channelProfile.channel.name, "Medium",
@@ -2989,18 +3070,25 @@ describe("the tier delegate on HAP-NodeJS's own multi-tier camera stack", () => 
     abort.abort();
   });
 
-  /* HAP-NodeJS's constructor throws a TypeError for a recording option it refuses, which a delegate built here would carry out of the row. The accessory is published
-   * by hand as in the row before, which raises each tier HAP-NodeJS keeps running, each marked recorded as the camera records every tier: none at the catalog's
-   * defaults, and the one the timeshift list names, and not the recorded tiers the list leaves out, where the list names Low alone.
+  /* HAP-NodeJS's constructor throws a TypeError for a sensor it refuses, which a delegate built here would carry out of the row. The accessory is published by hand
+   * as in the row before, which raises each tier HAP-NodeJS keeps running: each tier the camera marks to keep running, viewed alone or recorded too, while a buffered
+   * tier recorded
+   * alone is held only while HomeKit allows recording, which no hub has turned on here. Each stream states its tier's use and whether it records on demand, and the
+   * recording HAP-NodeJS settles buffers exactly the recorded tiers the timeshift list names, serving the best buffered one or the best where none is.
    */
-  test("the real controller records every tier, buffering the ones the timeshift list names, and keeps running only those, each marked " +
-    "recorded", { skip: REAL_TIER_STACK_SKIP }, async () => {
+  test("the real controller records each tier the description records, buffering the ones the timeshift list names, and keeps running the viewed ones it names, " +
+    "each stating its use", { skip: REAL_TIER_STACK_SKIP }, async () => {
 
-    const cases: { expected: { id: number; recorded: boolean }[]; label: string; prebuffers: number[]; selection: TierSelection; served: number }[] = [
+    const cases: { expected: { id: number; recordOnDemand: boolean; use: string }[]; label: string; prebuffers: [ number, number ][]; selection: TierSelection;
+      served: number; }[] = [
 
-      { expected: [], label: "the catalog's defaults", prebuffers: [ 0, 0, 0 ], selection: { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: null }, served: 0 },
-      { expected: [{ id: 2, recorded: true }], label: "Low alone listed", prebuffers: [ 0, 0, PROTECT_HKSV_PREBUFFER ],
-        selection: { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: ["LOW"] }, served: 2 }
+      { expected: [], label: "the timeshift option off", prebuffers: [ [ 0, 0 ], [ 1, 0 ], [ 2, 0 ] ], selection: makeTierSelection(), served: 0 },
+      { expected: [{ id: 2, recordOnDemand: false, use: "both" }], label: "Low alone listed", prebuffers: [ [ 0, 0 ], [ 1, 0 ], [ 2, PROTECT_HKSV_PREBUFFER ] ],
+        selection: LOW_SERVED, served: 2 },
+      { expected: [], label: "High and Medium recorded alone, High listed", prebuffers: [ [ 0, PROTECT_HKSV_PREBUFFER ], [ 1, 0 ], [ 2, 0 ] ],
+        selection: makeTierSelection({ timeshift: ["HIGH"], view: ["LOW"] }), served: 0 },
+      { expected: [{ id: 0, recordOnDemand: false, use: "view" }], label: "High and Medium viewed alone, High listed", prebuffers: [[ 2, 0 ]],
+        selection: makeTierSelection({ record: ["LOW"], timeshift: ["HIGH"] }), served: 2 }
     ];
 
     for(const { expected, label, prebuffers, selection, served } of cases) {
@@ -3033,10 +3121,10 @@ describe("the tier delegate on HAP-NodeJS's own multi-tier camera stack", () => 
       // eslint-disable-next-line no-await-in-loop -- Each camera is published in turn.
       await settle();
 
-      assert.deepEqual(demanded.map(({ tier: { id, recorded } }) => ({ id, recorded })), expected,
-        label + ": the controller keeps running only the tiers the list names, leaving every tier on demand to a recording or a view");
-      assert.deepEqual(settledRecording(delegate.controller), { prebuffers: prebuffers.map((prebuffer, id) => [ id, prebuffer ]), served, tierIds: [ 0, 1, 2 ] },
-        label + ": and it records every tier, buffered where the list names it, serving the best buffered one or the best where none is");
+      assert.deepEqual(demanded.map(({ tier: { id, recordOnDemand, use } }) => ({ id, recordOnDemand, use })), expected,
+        label + ": the controller keeps running only the viewed tiers the list names, leaving every other tier to a recording or a view");
+      assert.deepEqual(settledRecording(delegate.controller), { prebuffers, served, tierIds: prebuffers.map(([id]) => id) },
+        label + ": and it records each recorded tier, buffered where the list names it, serving the best buffered one or the best where none is");
 
       delegate.shutdown();
       accessory.removeController(delegate.controller);
@@ -3053,26 +3141,26 @@ describe("the tier delegate on HAP-NodeJS's own multi-tier camera stack", () => 
     { skip: REAL_TIER_STACK_SKIP }, () => {
 
       const every = [ "HIGH", "MEDIUM", "LOW" ] as const;
+      const onDemand = makeTierSelection();
       const pair = (high: { bitrate: number; id: number }, medium: { bitrate: number; id: number }): ProtectCameraChannelConfig[] => [
         { ...makeChannel({ fps: 30, height: 720, id: high.id, name: "High", width: 1280 }), bitrate: high.bitrate },
         { ...makeChannel({ fps: 30, height: 720, id: medium.id, name: "Medium", width: 1280 }), bitrate: medium.bitrate } ];
       const cases: { channels: ProtectCameraChannelConfig[]; label: string; selection: TierSelection; served: number }[] = [
 
-        { channels: CHANNELS, label: "the timeshift option off", selection: { available: every, timeshift: null }, served: 0 },
-        { channels: CHANNELS, label: "an emptied list", selection: { available: every, timeshift: [] }, served: 0 },
-        { channels: CHANNELS, label: "High listed", selection: { available: every, timeshift: ["HIGH"] }, served: 0 },
-        { channels: CHANNELS, label: "Low listed", selection: { available: every, timeshift: ["LOW"] }, served: 2 },
-        { channels: CHANNELS, label: "every quality listed", selection: { available: every, timeshift: every }, served: 0 },
-        { channels: pair({ bitrate: 1500000, id: 0 }, { bitrate: 2000000, id: 1 }), label: "an equal-size pair", selection: { available: every, timeshift: null },
-          served: 1 },
+        { channels: CHANNELS, label: "the timeshift option off", selection: onDemand, served: 0 },
+        { channels: CHANNELS, label: "an emptied list", selection: makeTierSelection({ timeshift: [] }), served: 0 },
+        { channels: CHANNELS, label: "High listed", selection: TIMESHIFTED, served: 0 },
+        { channels: CHANNELS, label: "Low listed", selection: LOW_SERVED, served: 2 },
+        { channels: CHANNELS, label: "every quality listed", selection: makeTierSelection({ timeshift: every }), served: 0 },
+        { channels: CHANNELS, label: "High recorded alone and Low listed", selection: makeTierSelection({ timeshift: ["LOW"], view: [ "MEDIUM", "LOW" ] }), served: 2 },
+        { channels: CHANNELS, label: "High viewed alone and listed", selection: makeTierSelection({ record: [ "MEDIUM", "LOW" ], timeshift: ["HIGH"] }), served: 1 },
+        { channels: pair({ bitrate: 1500000, id: 0 }, { bitrate: 2000000, id: 1 }), label: "an equal-size pair", selection: onDemand, served: 1 },
         { channels: pair({ bitrate: 1500000, id: 0 }, { bitrate: 2000000, id: 1 }), label: "an equal-size pair with the lesser bitrate listed",
-          selection: { available: every, timeshift: ["HIGH"] }, served: 0 },
-        { channels: pair({ bitrate: 1500400, id: 0 }, { bitrate: 1500200, id: 1 }), label: "a pair rounding to one kbps",
-          selection: { available: every, timeshift: null }, served: 0 },
+          selection: TIMESHIFTED, served: 0 },
+        { channels: pair({ bitrate: 1500400, id: 0 }, { bitrate: 1500200, id: 1 }), label: "a pair rounding to one kbps", selection: onDemand, served: 0 },
         { channels: pair({ bitrate: 1500200, id: 0 }, { bitrate: 1500400, id: 1 }), label: "a pair rounding to one kbps, the higher bitrate the higher identifier",
-          selection: { available: every, timeshift: null }, served: 1 },
-        { channels: pair({ bitrate: 1500000, id: 1 }, { bitrate: 1500000, id: 0 }), label: "a pair of one bitrate", selection: { available: every, timeshift: null },
-          served: 0 }
+          selection: onDemand, served: 1 },
+        { channels: pair({ bitrate: 1500000, id: 1 }, { bitrate: 1500000, id: 0 }), label: "a pair of one bitrate", selection: onDemand, served: 0 }
       ];
 
       for(const { channels, label, selection, served } of cases) {
@@ -3092,7 +3180,8 @@ describe("the tier delegate on HAP-NodeJS's own multi-tier camera stack", () => 
 
         assert.equal(description.servedTierId, served, label + ": HBUP's description serves the tier the row names");
         assert.equal(settled?.served, served, label + ": and HAP-NodeJS serves the same tier");
-        assert.deepEqual(settled.tierIds, description.tiers?.map(({ id }) => id), label + ": recording every tier the description names");
+        assert.deepEqual(settled.tierIds, description.sensor.tiers.filter(({ use }) => use !== "view").map(({ id }) => id),
+          label + ": recording every tier the description records");
 
         delegate.shutdown();
         abort.abort();

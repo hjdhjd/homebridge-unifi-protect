@@ -36,7 +36,7 @@ import type { TierSelection } from "../../media/stream-tier-policy.ts";
 import { configured } from "../device-base.ts";
 import { isolateAccessoryChange } from "../../nvr/nvr-accessory-change.ts";
 import { mqttTopics } from "../../mqtt.ts";
-import { offeredTierChannels } from "../../media/stream-tier-policy.ts";
+import { tierChannels } from "../../media/stream-tier-policy.ts";
 
 // The source tag threaded through the capability-reconcile and doorbell-capability methods: "construct" marks establishment (a fresh adoption or a Homebridge
 // restart), "observe" a live reconcile. The establishment-only side effects - the Access lock's SECURED resting stamp and the night vision dimmer's value push - branch
@@ -115,7 +115,7 @@ export interface ProtectCameraHints extends ProtectHints {
   // The single RTSP stream profile (LOW, MEDIUM, or HIGH) pinned to feed the timeshift buffer; unset when Protect is left to negotiate the best available profile.
   substrateDefault?: string;
 
-  // The stream qualities the camera offers and feeds a timeshift buffer from on HAP-NodeJS's multi-tier camera stack, as its options select them.
+  // The stream qualities HomeKit views and records and the camera feeds a timeshift buffer from on HAP-NodeJS's multi-tier camera stack, as its options select them.
   tierSelection: TierSelection;
 
   // Whether the camera's video stream is transcoded rather than passed through.
@@ -266,10 +266,8 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
 
     const smartDetect = this.ufp.featureFlags.hasSmartDetect && this.hasFeature("Motion.SmartDetect");
 
-    // The timeshift list reads null where its option is off, which only the option's own test tells apart from a list emptied on purpose that selects nothing. Every
-    // timeshifted quality is available too, which the available list joins here once, in the tier table's order, for every reader of the selection.
+    // The timeshift list reads null where its option is off, which only the option's own test tells apart from a list emptied on purpose that selects nothing.
     const timeshift = this.hasFeature("Video.Stream.Timeshift") ? this.#readQualityList("Video.Stream.Timeshift") : null;
-    const available = [ ...this.#readQualityList("Video.Stream.Available"), ...(timeshift ?? []) ];
 
     this.hints = {
 
@@ -290,7 +288,7 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
       smartDetect: smartDetect,
       smartDetectSensors: smartDetect && this.hasFeature("Motion.SmartDetect.ObjectSensors"),
 
-      tierSelection: { available: STREAM_QUALITY_TIERS.filter(({ tier }) => available.includes(tier)).map(({ tier }) => tier), timeshift },
+      tierSelection: { record: this.#readQualityList("Video.Stream.Record"), timeshift, view: this.#readQualityList("Video.Stream.View") },
       transcode: this.hasFeature("Video.Transcode"),
       transcodeBitrate: this.getFeatureNumber("Video.Transcode.Bitrate") ?? -1,
       transcodeHighLatency: this.hasFeature("Video.Transcode.HighLatency"),
@@ -1812,24 +1810,46 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
    */
   public onStreamingEstablish(derived: AdvertisedStreams): void {
 
-    // A camera on the multi-tier camera stack sets no channel preference, since the stack asks for each tier's stream itself, and dials no RTSP. It narrates at debug,
-    // and tells at info the channels it offers where its offered list departs from its default, and the channels that feed a timeshift buffer wherever any does,
-    // since by default none does.
+    /* A camera on the multi-tier camera stack sets no channel preference, since the stack asks for each tier's stream itself, and dials no RTSP. It narrates at debug,
+     * and tells at info where a quality list departs from its default, which views, records and timeshifts every quality, a list departing where it names fewer than
+     * every quality. A narrowed view list names the channels HomeKit views and a narrowed record list the ones it records, each with the channel used where the list
+     * leaves none. A narrowed timeshift list names the channels it keeps running, and one that keeps none running, whether turned off, emptied or naming only channels
+     * the camera lacks or uses for nothing, tells that the camera streams on demand.
+     */
     if(this.usesTierStack) {
 
       this.narrateTierEstablish(derived);
 
-      const offered = offeredTierChannels({ channels: derived.profiles.map((profile) => profile.channel), selection: this.hints.tierSelection });
-      const kept = offered.filter(({ keepRunning }) => keepRunning);
+      const used = tierChannels({ channels: derived.profiles.map((profile) => profile.channel), selection: this.hints.tierSelection });
+      const kept = used.filter(({ keepRunning }) => keepRunning);
+      const { record, timeshift, view } = this.hints.tierSelection;
 
-      if(this.hints.tierSelection.available.length < STREAM_QUALITY_TIERS.length) {
+      if(view.length < STREAM_QUALITY_TIERS.length) {
 
-        this.log.info("Native streaming is configured to offer only: %s.", offered.map(({ channel }) => channel.name).join(", "));
+        this.log.info("Native streaming is configured to view only: %s.", used.filter(({ use }) => use !== "record").map(({ channel }) => channel.name).join(", "));
+      }
+
+      if(record.length < STREAM_QUALITY_TIERS.length) {
+
+        this.log.info("Native streaming is configured to record only: %s.", used.filter(({ use }) => use !== "view").map(({ channel }) => channel.name).join(", "));
+      }
+
+      if((timeshift !== null) && (timeshift.length === STREAM_QUALITY_TIERS.length)) {
+
+        return;
       }
 
       if(kept.length > 0) {
 
-        this.log.info("Native streaming is configured to timeshift: %s.", kept.map(({ channel }) => channel.name).join(", "));
+        this.log.info("Native streaming is configured to timeshift only: %s.", kept.map(({ channel }) => channel.name).join(", "));
+
+        return;
+      }
+
+      // A camera with no channel to use streams nothing on demand either...the stack refuses it, and the camera falls back to the single-tier camera stack.
+      if(used.length > 0) {
+
+        this.log.info("Native streaming is configured to stream on demand.");
       }
 
       return;
@@ -1883,16 +1903,17 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
     this.announceFeature({ label: "Higher quality snapshots", option: "Video.HighResSnapshots" });
   }
 
-  // Narrate, at debug, a camera's establishment on HAP-NodeJS's multi-tier camera stack: the channels it offers as tiers and the ones it records, each by its
-  // profile's name. Protected so the package camera narrates its own establishment through the same line.
+  // Narrate, at debug, a camera's establishment on HAP-NodeJS's multi-tier camera stack: the channels HomeKit views and the ones it records, each by its profile's
+  // name. Protected so the package camera narrates its own establishment through the same line.
   protected narrateTierEstablish(derived: AdvertisedStreams): void {
 
     const names = new Map(derived.profiles.map((profile) => [ profile.channel.id, profile.name ]));
-    const offered = offeredTierChannels({ channels: derived.profiles.map((profile) => profile.channel), selection: this.hints.tierSelection });
-    const recorded = offered.filter((entry) => entry.recorded);
+    const used = tierChannels({ channels: derived.profiles.map((profile) => profile.channel), selection: this.hints.tierSelection });
+    const viewed = used.filter(({ use }) => use !== "record");
+    const recorded = used.filter(({ use }) => use !== "view");
 
     this.log.debug("Using HAP-NodeJS's multi-tier camera stack for this camera, streaming from %s and recording from %s [%s].",
-      offered.map(({ channel }) => names.get(channel.id)).join(", "), (recorded.length > 0) ? recorded.map(({ channel }) => names.get(channel.id)).join(", ") : "none",
+      viewed.map(({ channel }) => names.get(channel.id)).join(", "), (recorded.length > 0) ? recorded.map(({ channel }) => names.get(channel.id)).join(", ") : "none",
       this.videoCodecName);
   }
 

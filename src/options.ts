@@ -95,9 +95,9 @@ const mqtt = mqttFeatureOptions({ defaultTopic: PROTECT_MQTT_TOPIC, scopes: ["co
 export type StreamQualityTier = "HIGH" | "LOW" | "MEDIUM";
 
 /* The stream-quality tiers every stream-quality option names: the channel direct RTSP livestreaming and the timeshift buffer each use, and the qualities a camera
- * streaming natively offers and keeps running. Each row pairs the canonical form the streaming layer steers on, which a channel answers to by its name, with the text
- * the picker offers and the configuration stores, which makes the two spellings one table rather than two hand-authored lists that could drift apart. The rows read in
- * descending quality order, which is the order the pickers render, the order a list of qualities is read in, and the order a pin resolves through when more than one
+ * streaming natively views, records and keeps running. Each row pairs the canonical form the streaming layer steers on, which a channel answers to by its name, with the
+ * text the picker offers and the configuration stores, which makes the two spellings one table rather than two hand-authored lists that could drift apart. The rows read
+ * in descending quality order, which is the order the pickers render, the order a list of qualities is read in, and the order a pin resolves through when more than one
  * tier is named at once...the best quality named is the one that wins.
  */
 export const STREAM_QUALITY_TIERS: readonly { readonly choice: string; readonly tier: StreamQualityTier }[] = [
@@ -177,6 +177,10 @@ export function smartDetectLabel(value: string): string {
   return SMART_DETECT_LABELS[value] ?? humanizeDetectionType(value);
 }
 
+// The caption of the Video category's channel table, which lays the view, record and timeshift lists out side by side.
+const VIDEO_CHANNEL_TABLE_CAPTION = "Choose which channels HomeKit can view and record, and which of them to timeshift. Timeshifting keeps a channel streaming to " +
+  "Homebridge all the time, which costs your Protect controller very little...on Wi-Fi or a slower link, consider timeshifting only Medium and Low.";
+
 /* eslint-disable @stylistic/max-len -- The catalog's category and option entries are one-line records, kept unwrapped by intent. */
 
 // Feature option categories.
@@ -196,7 +200,7 @@ export const featureOptionCategories: FeatureCategoryEntry<ProtectCategoryMeta>[
   { description: "Security System", meta: { modelKey: ["nvr"] }, name: "SecuritySystem" },
   { description: "Sensor", meta: { modelKey: ["sensor"] }, name: "Sensor" },
   { description: "UniFi Access", meta: { modelKey: ["camera"] }, name: "UniFi.Access" },
-  { description: "Video & Streaming", meta: { modelKey: ["camera"] }, name: "Video", tables: [{ columns: [ { label: "Available", option: "Stream.Available" }, { label: "Timeshift", option: "Stream.Timeshift" } ], description: "Choose the channels HomeKit can use, and which of them to timeshift. Timeshifting is off by default. HBUP responds very quickly on demand, and each channel you timeshift adds load on your Protect controller.", rowLabel: "Channel" }] },
+  { description: "Video & Streaming", meta: { modelKey: ["camera"] }, name: "Video", tables: [{ columns: [ { label: "View", option: "Stream.View" }, { label: "Record", option: "Stream.Record" }, { label: "Timeshift", option: "Stream.Timeshift" } ], description: VIDEO_CHANNEL_TABLE_CAPTION, rowLabel: "Channel" }] },
   { description: "HomeKit Secure Video", meta: { featureByModel: { camera: ["hasMotionDetection"] }, modelKey: ["camera"] }, name: "Video.HKSV" },
   { description: "Timeshift Buffer", meta: { modelKey: ["camera"] }, name: "Video.Timeshift" }
 ];
@@ -318,8 +322,9 @@ export const featureOptions: Record<string, FeatureOptionEntry<ProtectOptionMeta
   "Video": [
 
     { default: true, description: "Stream and record this camera natively in HomeKit, with no transcoding. Requires HEVC, Homebridge 2.6.0-beta.1 or later, and cropping disabled.", meta: { hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, name: "Stream.Native" },
-    { choices: streamQualityChoices, default: true, defaultValue: ALL_CHOICES, description: "Stream and record the selected channels in HomeKit.", group: "Stream.Native", includes: "Stream.Timeshift", meta: { cameraPath: "native", hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, multiple: true, name: "Stream.Available" },
-    { choices: streamQualityChoices, default: false, defaultValue: ALL_CHOICES, description: "Keep the selected channels streaming all the time, for footage from before an event and faster live views.", group: "Stream.Native", meta: { cameraPath: "native", hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, multiple: true, name: "Stream.Timeshift" },
+    { choices: streamQualityChoices, default: true, defaultValue: ALL_CHOICES, description: "View the selected channels live in HomeKit.", group: "Stream.Native", meta: { cameraPath: "native", hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, multiple: true, name: "Stream.View" },
+    { choices: streamQualityChoices, default: true, defaultValue: ALL_CHOICES, description: "Record the selected channels with HomeKit Secure Video.", group: "Stream.Native", meta: { cameraPath: "native", hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, multiple: true, name: "Stream.Record" },
+    { choices: streamQualityChoices, default: true, defaultValue: ALL_CHOICES, description: "Keep the selected channels streaming all the time, for footage from before an event and faster live views.", group: "Stream.Native", meta: { cameraPath: "native", hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] }, multiple: true, name: "Stream.Timeshift" },
     { default: false, defaultValue: "", description: "Path to the FFmpeg executable HBUP uses for streaming and recording. Default: the bundled FFmpeg build for your platform, or the first FFmpeg found in your path.", inputSize: 40, name: "FFmpeg.Path", scopes: ["global"] },
     { default: true, description: "Use hardware-accelerated transcoding when available (Apple Macs, Intel Quick Sync Video-enabled CPUs, Raspberry Pi 4).", name: "Transcode.Hardware" },
     { default: true, description: "When streaming to low-latency clients (e.g. at home), transcode livestreams, instead of transmuxing them.", meta: { cameraPath: "legacy" }, name: "Transcode" },

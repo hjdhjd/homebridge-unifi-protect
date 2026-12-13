@@ -521,16 +521,16 @@ describe("the native streaming options", () => {
     assert.deepEqual([ entry.choices, entry.defaultValue, entry.group, entry.multiple ], [ undefined, undefined, undefined, undefined ], "and it is a plain toggle");
   });
 
-  /* The offered and timeshift qualities are pick-several lists over the stream-quality table, grouped under the toggle they refine and gated as it is. Every quality
-   * is offered by default, and none feeds a timeshift buffer until the timeshift list is turned on, which then selects every quality.
+  /* The view, record and timeshift qualities are pick-several lists over the stream-quality table, grouped under the toggle they refine and gated as it is. Every
+   * quality is viewed, recorded and timeshifted by default, and each list selects every quality when it applies with nothing chosen.
    */
-  test("Stream.Available and Stream.Timeshift follow the toggle as grouped quality lists, the first on by default and the second off", () => {
+  test("Stream.View, Stream.Record and Stream.Timeshift follow the toggle as grouped quality lists, each on by default", () => {
 
     const tiers = [ { label: "High", value: "High" }, { label: "Medium", value: "Medium" }, { label: "Low", value: "Low" } ];
 
-    assert.deepEqual(optionNames("Video").slice(0, 3), [ "Stream.Native", "Stream.Available", "Stream.Timeshift" ], "the lists follow the toggle");
+    assert.deepEqual(optionNames("Video").slice(0, 4), [ "Stream.Native", "Stream.View", "Stream.Record", "Stream.Timeshift" ], "the lists follow the toggle");
 
-    for(const [ name, enabled ] of [ [ "Stream.Available", true ], [ "Stream.Timeshift", false ] ] as const) {
+    for(const name of [ "Stream.View", "Stream.Record", "Stream.Timeshift" ]) {
 
       const entry = optionEntry("Video", name);
 
@@ -538,7 +538,7 @@ describe("the native streaming options", () => {
       assert.deepEqual(entry.choices, tiers, name + " offers every quality, labels and values alike");
       assert.equal(entry.multiple, true, name + " is a list");
       assert.equal(entry.defaultValue, ALL_CHOICES, name + " selects every quality when it applies with nothing chosen");
-      assert.equal(entry.default, enabled, name + (enabled ? " is on by default" : " is off by default"));
+      assert.equal(entry.default, true, name + " is on by default");
       assert.equal(entry.group, "Stream.Native", name + " is grouped under the toggle");
       assert.deepEqual(entry.meta, { cameraPath: "native", hasCameraFeature: ["hasMotionDetection"], videoCodec: ["h265"] },
         name + " shows where the toggle shows, and applies to a camera streaming natively");
@@ -552,7 +552,8 @@ describe("the native streaming options", () => {
 
       [ "Video", "Stream.Native", "Stream and record this camera natively in HomeKit, with no transcoding. Requires HEVC, Homebridge 2.6.0-beta.1 or later, " +
         "and cropping disabled." ],
-      [ "Video", "Stream.Available", "Stream and record the selected channels in HomeKit." ],
+      [ "Video", "Stream.View", "View the selected channels live in HomeKit." ],
+      [ "Video", "Stream.Record", "Record the selected channels with HomeKit Secure Video." ],
       [ "Video", "Stream.Timeshift", "Keep the selected channels streaming all the time, for footage from before an event and faster live views." ]
     ] as const) {
 
@@ -560,32 +561,33 @@ describe("the native streaming options", () => {
     }
   });
 
-  // A camera streaming natively records every channel it has available, which the available list decides, and HomeKit Secure Video's options carry no quality.
+  // A camera streaming natively records the channels the record list names, and HomeKit Secure Video's options carry no quality.
   test("HomeKit Secure Video's options declare no recording quality, and keep the recording switch", () => {
 
     assert.equal(optionEntry("Video.HKSV", "Recording.Quality"), undefined, "the catalog declares no recording quality option");
     assert.deepEqual(optionNames("Video.HKSV"), [ "StatusLedIndicator", "Recording.Switch" ], "and the category's options stand as they were beside it");
   });
 
-  /* The settings page lays the available and timeshift lists out as one table over the stream-quality choices, in the owner's words, and the available list always
-   * includes the timeshift list's selection, a rule the page shows and the camera applies as it reads its options. HBPU's catalog build refuses a table or a link it
-   * cannot lay out, and the index it builds carries the table and the link.
+  /* The settings page lays the view, record and timeshift lists out as one table over the stream-quality choices, in the owner's words, each column standing on its
+   * own: no list includes another's selection, and the camera reads each list alone. HBPU's catalog build refuses a table it cannot lay out, and the index it builds
+   * carries the table and no link.
    */
-  test("the Video category lays the available and timeshift lists out as one table, and the available list includes the timeshift list", () => {
+  test("the Video category lays the view, record and timeshift lists out as one table, and no list includes another", () => {
 
-    assert.deepEqual(featureOptionCategories.find(({ name }) => name === "Video")?.tables, [{ columns: [ { label: "Available", option: "Stream.Available" },
-      { label: "Timeshift", option: "Stream.Timeshift" } ], description: "Choose the channels HomeKit can use, and which of them to timeshift. " +
-        "Timeshifting is off by default. HBUP responds very quickly on demand, and each channel you timeshift adds load on your Protect controller.",
+    assert.deepEqual(featureOptionCategories.find(({ name }) => name === "Video")?.tables, [{ columns: [ { label: "View", option: "Stream.View" },
+      { label: "Record", option: "Stream.Record" }, { label: "Timeshift", option: "Stream.Timeshift" } ], description: "Choose which channels HomeKit can view and " +
+        "record, and which of them to timeshift. Timeshifting keeps a channel streaming to Homebridge all the time, which costs your Protect controller very " +
+        "little...on Wi-Fi or a slower link, consider timeshifting only Medium and Low.",
     rowLabel: "Channel" }], "one table, its caption, row heading and column headings in the owner's words");
     assert.deepEqual(featureOptionCategories.filter(({ tables }) => tables !== undefined).map(({ name }) => name), ["Video"], "and no other category declares one");
-    assert.equal(optionEntry("Video", "Stream.Available")?.includes, "Stream.Timeshift", "the available list includes the timeshift list");
-    assert.deepEqual(Object.values(featureOptions).flat().filter((entry) => entry.includes !== undefined).map(({ name }) => name), ["Stream.Available"],
-      "and no other option declares a link of its kind");
+    assert.deepEqual(Object.values(featureOptions).flat().filter((entry) => entry.includes !== undefined).map(({ name }) => name), [],
+      "and no option declares a link to another");
 
     const index = buildCatalogIndex(featureOptionCategories, featureOptions);
 
-    assert.deepEqual(Object.keys(index.tableColumns), [ "video.stream.available", "video.stream.timeshift" ], "HBPU's catalog build lays each list out in the table");
-    assert.deepEqual({ ...index.includedOptions }, { "video.stream.available": "Video.Stream.Timeshift" }, "and composes the link to the timeshift list");
+    assert.deepEqual(Object.keys(index.tableColumns), [ "video.stream.view", "video.stream.record", "video.stream.timeshift" ],
+      "HBPU's catalog build lays each list out in the table");
+    assert.deepEqual({ ...index.includedOptions }, {}, "and composes no link");
   });
 
   // Each list is held whole, in catalog order, which makes an option a later edit marks or unmarks show here.
@@ -600,6 +602,7 @@ describe("the native streaming options", () => {
       "Audio.TwoWay.Direct", "Video.Transcode", "Video.Transcode.Bitrate", "Video.Transcode.HighLatency", "Video.Transcode.HighLatency.Bitrate", "Video.Rtsp.Only",
       "Video.Crop", "Video.Crop.X", "Video.Crop.Y", "Video.Crop.Width", "Video.Crop.Height", "Video.Timeshift.Livestream", "Video.Timeshift.Only" ],
     "the options that apply to a camera streaming through FFmpeg");
-    assert.deepEqual(onPath("native"), [ "Video.Stream.Available", "Video.Stream.Timeshift" ], "and the options that apply to a camera streaming natively");
+    assert.deepEqual(onPath("native"), [ "Video.Stream.View", "Video.Stream.Record", "Video.Stream.Timeshift" ],
+      "and the options that apply to a camera streaming natively");
   });
 });

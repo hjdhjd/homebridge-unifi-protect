@@ -36,11 +36,15 @@ HomeKit Secure Video has been a feature in HomeKit since the launch of iOS 13. I
   * It's important to note: **HomeKit decides how long each event will be, by default**. In practice, I've seen events as long 5 or 10 minutes in high-traffic areas. HomeKit continues to record an event for as long as it thinks there's some motion of interest to the user.
   * If you place a camera in a very high traffic area, say a kitchen or a family room, and enable HKSV, you're likely going to get long motion events captured in HomeKit. It's not a bug, it's the way HomeKit Secure Video is designed. 😄
 
-#### Timeshifting
+#### Choosing Channels
 
-A camera that streams natively streams on demand by default. HBUP starts its channels only when HomeKit records an event or someone opens a liveview. HBUP responds very quickly on demand, and each channel you timeshift adds load on your Protect controller.
+A camera that streams natively offers HomeKit its High, Medium, and Low channels, and you decide what HomeKit does with each one in the *Video & Streaming* section of the HBUP webUI's Settings tab (`Video.Stream.View`, `Video.Stream.Record`, and `Video.Stream.Timeshift`):
 
-`Video.Stream.Timeshift` keeps the channels you choose streaming all the time, for footage from before an event and faster live views. HomeKit decides how much of that footage it keeps, and for many setups the difference is small.
+  * *View*: HomeKit can show the channel in liveviews.
+  * *Record*: HomeKit Secure Video records the channel.
+  * *Timeshift*: HBUP keeps the channel streaming all the time, which lets liveviews start instantly and recordings include the moments before an event.
+
+Everything is enabled by default, and that's where I'd leave it for most setups. Since HomeKit needs at least one channel to view and one to record, HBUP still uses the best one if you disable *View* or *Record* for every channel. To stop recording a camera, turn off recording for it in the Home app.
 
 You'll know a camera is timeshifting by the 🎞️ at the start of its HKSV line in the Homebridge log when HBUP starts.
 

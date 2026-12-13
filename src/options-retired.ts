@@ -148,16 +148,22 @@ function rewritePlates(configuredOptions: readonly string[]): { configuredOption
 }
 
 /* The options retired with nothing carried over, declared with the choices and defaults the catalog last gave them: the list of stream qualities a camera streaming
- * natively kept running and its on-demand recording toggle, whose choices Video.Stream.Timeshift makes in one list, and the quality such a camera recorded HKSV
- * events from, which follows Video.Stream.Available. Every entry addressing one of them is dropped, and nothing is composed in its place. The declaration matters to
- * the drop because the engine reads an entry against it: an option's value declaration is what lets an entry carrying a value, in the canonical grammar or the
- * retired dot form, read as addressing that option. No declaration names a group or the catalog's metadata, since a group must name a parent this catalog would have
- * to register.
+ * natively kept running and its on-demand recording toggle, whose choices Video.Stream.Timeshift makes in one list, the list of stream qualities such a camera made
+ * available to HomeKit, whose choices Video.Stream.View and Video.Stream.Record make apart, and the quality such a camera recorded HKSV events from, which follows
+ * Video.Stream.Record. Every entry addressing one of them is dropped, and nothing is composed in its place. The declaration matters to the drop because the engine
+ * reads an entry against it: an option's value declaration is what lets an entry carrying a value, in the canonical grammar or the retired dot form, read as
+ * addressing that option. No declaration names a group, the catalog's metadata or a link to another option, since a group must name a parent this catalog would have
+ * to register, and a link must name an option it declares.
  */
 const DROPPED_OPTIONS: Readonly<Record<string, readonly FeatureOptionEntry[]>> = {
 
-  "Video": [{ choices: streamQualityChoices, default: false, defaultValue: ALL_CHOICES, description: "The stream qualities a camera streaming natively kept running.",
-    multiple: true, name: "Stream.AlwaysOn" }],
+  "Video": [
+
+    { choices: streamQualityChoices, default: false, defaultValue: ALL_CHOICES, description: "The stream qualities a camera streaming natively kept running.",
+      multiple: true, name: "Stream.AlwaysOn" },
+    { choices: streamQualityChoices, default: true, defaultValue: ALL_CHOICES, description: "The stream qualities a camera streaming natively made available to HomeKit.",
+      multiple: true, name: "Stream.Available" }
+  ],
   "Video.HKSV": [ { default: false, description: "Whether a camera streaming natively recorded HKSV events on demand.", name: "OnDemand" },
     { choices: streamQualityChoices, default: true, defaultValue: "High", description: "The stream quality a camera streaming natively recorded HKSV events from.",
       name: "Recording.Quality" } ]

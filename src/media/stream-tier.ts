@@ -167,7 +167,8 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
   public readonly talkbackStarted?: (talker: Talker) => TalkbackSink | undefined;
   public readonly timeshift = null;
 
-  // The views at home on each tier and the views from away, which every running tier serves. Together with the recordings, they set each tier's urgency.
+  // The views at home on each tier and the views from away, which every running tier a viewer is offered serves. Together with the recordings, they set each tier's
+  // urgency.
   #awayViews = 0;
 
   // Whether the camera's record named HEVC at the last note, which lets the codec leaving HEVC be told once, at its edge.
@@ -197,7 +198,7 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
   // The subscription to HAP-NodeJS's recorder channel, which every camera on the stack shares, for the event that tells of a recording HomeKit finished with.
   readonly #recorder: Disposable;
 
-  // Each of the camera's channel profiles, by its channel's identifier, which is also the identifier of the tier each offered channel streams.
+  // Each of the camera's channel profiles, by its channel's identifier, which is also the identifier of the tier each used channel streams.
   readonly #profiles: ReadonlyMap<number, ChannelProfile>;
 
   // Whether the acknowledgment of recording is owed, from recording turning on while the served tier is not ready until it is ready or recording turns off again.
@@ -240,8 +241,9 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
   // Each talker's own controller, which the talker's end and a shutdown each abort, a shutdown without waiting on the stack to end the talker.
   readonly #talkbacks = new Set<AbortController>();
 
-  // The camera's tiers in the stack's rank order, which the line a view from away writes lists and whose first a snapshot's livestream asks for.
-  readonly #tiers: readonly CameraVideoTier[];
+  // The camera's tiers a viewer is offered, in the stack's rank order, which a view from away is sent, the line telling of it lists, and whose first a snapshot's
+  // livestream asks for. A tier HomeKit records alone reaches no viewer.
+  readonly #viewedTiers: readonly CameraVideoTier[];
 
   // The telemetry a recording a hub closed with the reason TIMEOUT kept for its timed-out line, from the end until that line takes it or the next recording starts.
   // The stack raises the timed-out problem beside the end and delivers it on a later microtask, naming the served tier and not the hub's stream.
@@ -267,36 +269,39 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
 
       const isPackage = isPackageCameraContext(protectCamera.accessory.context);
       // A package camera reads its parent's channels from the record the two share, and buffers its channel where its parent buffers one it records.
-      const { sensor, servedTierId, tiers } = describeTierSensor({ channels: derived.profiles.map((profile) => profile.channel), hap: this.#hap,
+      const { sensor, servedTierId } = describeTierSensor({ channels: derived.profiles.map((profile) => profile.channel), hap: this.#hap,
         parentChannels: isPackage ? protectCamera.ufp.channels : null, selection: protectCamera.hints.tierSelection,
         uuid: this.#hap.uuid.generate(isPackage ? packageCameraId(protectCamera.mac) : protectCamera.mac) });
 
-      /* A camera records every tier the description names, one of each quality: each tier marked on demand has its stream started at a hub's recording open, and
-       * every other is buffered, each recording reaching back the prebuffer HAP-NodeJS defaults to, which the camera states wherever it buffers any tier. HomeKit's
-       * recording switch for the camera decides whether one is recorded at all. A sensor that offers no tier names none, and HAP-NodeJS refuses that sensor before it
-       * reads the recording option.
-       */
-      const recording: CameraBufferRecordingOptions = { ...(tiers?.some(({ onDemand }) => onDemand !== true) ? { prebuffer: PROTECT_HKSV_PREBUFFER } : {}),
-        sensorUUID: sensor.uuid, shouldRecord: (): boolean => !protectCamera.accessory.context.hksvRecordingDisabled, tiers };
+      // The tiers HAP-NodeJS records, each whose use is 'both' or 'record', one of each quality, in the sensor's order.
+      const recordedTiers = sensor.tiers.filter(({ use }) => use !== "view");
 
-      this.#lesserRecordedTiers = new Set(tiers?.map(({ id }) => id).filter((id) => id !== servedTierId));
+      /* A camera records every tier its sensor states the use 'both' or 'record' for: each tier marked to record on demand has its stream started at a hub's recording
+       * open, and every other is buffered, each recording reaching back the prebuffer HAP-NodeJS defaults to, which the camera states wherever it buffers any recorded
+       * tier. HomeKit's recording switch for the camera decides whether one is recorded at all. A sensor that holds no tier is refused by HAP-NodeJS before it reads
+       * the recording option.
+       */
+      const buffers = recordedTiers.some(({ recordOnDemand }) => recordOnDemand !== true);
+      const recording: CameraBufferRecordingOptions = { ...(buffers ? { prebuffer: PROTECT_HKSV_PREBUFFER } : {}), sensorUUID: sensor.uuid,
+        shouldRecord: (): boolean => !protectCamera.accessory.context.hksvRecordingDisabled };
+
+      this.#lesserRecordedTiers = new Set(recordedTiers.map(({ id }) => id).filter((id) => id !== servedTierId));
       this.#profiles = new Map(derived.profiles.map((profile) => [ profile.channel.id, profile ]));
 
       /* The acknowledgment of recording lists the recorded tiers in the order HAP-NodeJS writes a clip's video tracks: the served tier's first, then every other in
-       * the recording option's order. Each is told by its channel's size, name and bitrate, led by the film frames where the tier is buffered rather than started on
-       * demand.
+       * the sensor's order. Each is told by its channel's size, name and bitrate, led by the film frames where the tier is buffered rather than recorded on demand.
        */
-      this.#recordedFootage = (tiers ?? []).toSorted((a, b) => Number(b.id === servedTierId) - Number(a.id === servedTierId)).flatMap(({ id, onDemand }) => {
+      this.#recordedFootage = recordedTiers.toSorted((a, b) => Number(b.id === servedTierId) - Number(a.id === servedTierId)).flatMap(({ id, recordOnDemand }) => {
 
-        const marker = (onDemand === true) ? "" : (TIMESHIFT_MARKER + " ");
+        const marker = (recordOnDemand === true) ? "" : (TIMESHIFT_MARKER + " ");
         const profile = this.#profiles.get(id);
 
         return profile ? [marker + formatResolution(profile.resolution) + " (" + profile.channel.name + ", " + formatBps(profile.channel.bitrate) + ")"] : [];
       }).join(", ");
-      this.#servedOnDemand = tiers?.find(({ id }) => id === servedTierId)?.onDemand === true;
-      this.#servedTier = sensor.tiers.find((tier) => tier.id === servedTierId) ?? null;
+      this.#servedTier = recordedTiers.find((tier) => tier.id === servedTierId) ?? null;
+      this.#servedOnDemand = this.#servedTier?.recordOnDemand === true;
       this.#snapshot = new ProtectSnapshot(protectCamera);
-      this.#tiers = sensor.tiers;
+      this.#viewedTiers = sensor.tiers.filter(({ use }) => use !== "record");
 
       // The snapshot pipeline's FFmpeg options. Crop reads off for a camera on the stack, and none is configured here.
       this.ffmpegOptions = new FfmpegOptions({
@@ -393,13 +398,15 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
     return { data: keyframe.movie, fps: channel?.fps ?? this.#servedTier?.frameRate ?? 0, kind: "fresh" };
   }
 
-  /* The livestream a snapshot opens when the stack holds no fresh keyframe: the best tier the camera offers, asked as that tier's stream asks for it, so a snapshot
-   * shares the session of that tier while it runs, and that tier's own stream can share the session a snapshot opened. The request declares no urgency, because the
-   * pool recovers a stalled session at the most urgent of its subscribers, and a snapshot must leave the tier's recovery to the tier's own stream.
+  /* The livestream a snapshot opens when the stack holds no fresh keyframe: the best tier a viewer is offered, a tier HomeKit records alone passed over, which makes
+   * this livestream open the picture a viewer of that tier is shown. The newest keyframe a snapshot reads first can come from any running tier, a tier recorded alone
+   * among them. The livestream is asked as that tier's stream asks for it, which lets a snapshot share the session of that tier while it runs and lets that tier's
+   * own stream share the session a snapshot opened. The request declares no urgency, because the pool recovers a stalled session at the most urgent of its
+   * subscribers, and a snapshot must leave the tier's recovery to the tier's own stream.
    */
   public snapshotLivestream(): Nullable<SnapshotLivestream> {
 
-    const best = this.#tiers[0];
+    const best = this.#viewedTiers[0];
     const channelProfile = best ? this.#profiles.get(best.id) : undefined;
 
     return channelProfile ? { channelProfile, options: { audio: this.#requestedAudio, discardOnDispose: true } } : null;
@@ -766,14 +773,15 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
     this.#timedOutTelemetry = null;
   }
 
-  /* A recording ended: the status light darkens as the last recording in flight ends. A recording HomeKit finished with is told by the recorder's own event, which
-   * states its length and arrives just ahead of this one, and writes no line here, nor does one a hub closed with the reason TIMEOUT, which the timed-out problem the
-   * stack raises beside this event tells on a later microtask, closing its line on the telemetry this end keeps. One that ended any other way is told at its
-   * outcome's level, HomeKit no longer allowing the camera to record at info, the camera going silent at warn and footage the stack could not finish at
-   * error, while the source reads available and the controller is running, since a recording an outage or a shutdown ended is the outage's to tell. A recording the
-   * stack cancelled while HomeKit's switches still allow the camera to record is told nowhere either: the Home app did not stop it, the camera left service, as it
-   * does when Homebridge disconnects its accessories ahead of telling a plugin of its shutdown, and the line that names the Home app would blame the wrong cause. An
-   * outcome a later HAP-NodeJS adds is told at error, with the reason the single-tier camera stack gives for an end it does not recognize.
+  /* A recording ended: the status light darkens as the last recording in flight ends. A recording HomeKit finished with is told by the recorder's own event, which states
+   * its length and arrives just ahead of this one, and writes no line here, nor does one ended with the outcome aborted, which only a signal the plugin answers a
+   * recording with ends, nor one a hub closed with the reason TIMEOUT, which the timed-out problem the stack raises beside this event tells on a later microtask, closing
+   * its line on the telemetry this end keeps. One that ended any other way is told at its outcome's level, HomeKit no longer allowing the camera to record at info, the
+   * camera going silent at warn and footage the stack could not finish at error, while the source reads available and the controller is running, since a recording an
+   * outage or a shutdown ended is the outage's to tell. A recording the stack cancelled while HomeKit's switches still allow the camera to record is told nowhere either:
+   * the Home app did not stop it, the camera left service, as it does when Homebridge disconnects its accessories ahead of telling a plugin of its shutdown, and the line
+   * that names the Home app would blame the wrong cause. An outcome a later HAP-NodeJS adds is told at error, with the reason the single-tier camera stack gives for an
+   * end it does not recognize.
    */
   #recordingEnded(end: CameraRecordingEnd): void {
 
@@ -786,7 +794,7 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
       void this.#host.setStatusLed(false);
     }
 
-    if(end.outcome === "ended") {
+    if((end.outcome === "ended") || (end.outcome === "aborted")) {
 
       return;
     }
@@ -890,8 +898,9 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
       this.log.info(TIER_LINES.streamingHome, profile?.name ?? "", this.#host.videoCodecName, formatBps(profile?.channel.bitrate ?? 0));
     } else {
 
-      // A view from away is sent every tier and chooses among them on the viewer's side, which the stack never hears of...the line names each tier the view is sent.
-      const sent = this.#tiers.map((tier) => {
+      // A view from away is sent every tier a viewer is offered and chooses among them on the viewer's side, which the stack never hears of...the line names each tier
+      // the view is sent.
+      const sent = this.#viewedTiers.map((tier) => {
 
         const profile = this.#profiles.get(tier.id);
 
@@ -951,14 +960,15 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
     return this.#hasAudio ? "opus" : undefined;
   }
 
-  /* A tier's livestream urgency: the active tolerance while a view or a recording uses the tier, a view from away using every running tier and a recording the served
-   * tier, and the idle one otherwise. Every other recorded tier stays idle through a recording, which eases off a strained controller rather than reconnecting that
-   * tier at once: HAP-NodeJS decides a recording from the served tier alone and HomeKit plays the served tier first, while a stall of any other recorded tier
-   * degrades that tier's own track of the clip alone.
+  /* A tier's livestream urgency: the active tolerance while a view or a recording uses the tier, a view from away using every running tier a viewer is offered and a
+   * recording the served tier, and the idle one otherwise. A tier HomeKit records alone is sent no view, and every other recorded tier stays idle through a
+   * recording, which eases off a strained controller rather than reconnecting that tier at once: HAP-NodeJS decides a recording from the served tier alone and
+   * HomeKit plays the served tier first, while a stall of any other recorded tier degrades that tier's own track of the clip alone.
    */
   #urgency(tierId: number): number {
 
-    const inUse = (this.#awayViews > 0) || this.#homeViews.has(tierId) || ((tierId === this.#servedTier?.id) && (this.#recordings.size > 0));
+    const awayViewed = (this.#awayViews > 0) && this.#viewedTiers.some(({ id }) => id === tierId);
+    const inUse = awayViewed || this.#homeViews.has(tierId) || ((tierId === this.#servedTier?.id) && (this.#recordings.size > 0));
 
     return inUse ? PROTECT_LIVESTREAM_ACTIVE_TOLERANCE_MS : PROTECT_LIVESTREAM_IDLE_TOLERANCE_MS;
   }

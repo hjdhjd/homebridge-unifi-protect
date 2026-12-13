@@ -25,6 +25,7 @@ import { afterEach, describe, test } from "node:test";
 import { featureOptionCategories, featureOptions } from "../../options.ts";
 import { makeTestNvr, restoreAccessories } from "../../nvr/testing.helpers.ts";
 import { validOption, validOptionCategory } from "../../webui/option-scope.ts";
+import type { CameraVideoTierOptions } from "@homebridge/hap-nodejs";
 import type { Nullable } from "homebridge-plugin-utils";
 import { PACKAGE_CHANNEL_NAME } from "../../media/resolution.ts";
 import { PROTECT_HKSV_PREBUFFER } from "../../settings.ts";
@@ -161,6 +162,16 @@ function tierController(camera: { stream: unknown }): TestTierController {
   return camera.stream.controller as unknown as TestTierController;
 }
 
+// Each tier of the sensor a camera's stand-in controller was built with, in the sensor's order: its identifier, its quality, its use, and each supply mark it
+// states. Each tier is read through every member a tier states, since a tier read as the union narrows to never inside a check of a member its use refuses.
+function tierUses(camera: { stream: unknown }): Pick<CameraVideoTierOptions, "id" | "keepRunning" | "quality" | "recordOnDemand" | "use">[] {
+
+  const tiers: readonly CameraVideoTierOptions[] = tierController(camera).options?.cameraCapabilities.videoSensors[0]?.tiers ?? [];
+
+  return tiers.map(({ id, keepRunning, quality, recordOnDemand, use }) => ({ id, ...((keepRunning === undefined) ? {} : { keepRunning }), quality,
+    ...((recordOnDemand === undefined) ? {} : { recordOnDemand }), use }));
+}
+
 describe("the streaming-delegate factory on both hosts", () => {
 
   test("an HEVC camera that can back HKSV gets the tier delegate where the host carries the stack, and the single-tier camera stack's delegate on a released " +
@@ -276,7 +287,7 @@ describe("a camera on a host carrying the stack", () => {
   test("the settings page offers each native streaming option on exactly the cameras whose record qualifies for the multi-tier camera stack", async () => {
 
     // Every option that serves a camera streaming natively alone, each offered where its category's gate and its own both pass.
-    const natives = [ { category: "Video", option: "Stream.Native" }, { category: "Video", option: "Stream.Available" },
+    const natives = [ { category: "Video", option: "Stream.Native" }, { category: "Video", option: "Stream.View" }, { category: "Video", option: "Stream.Record" },
       { category: "Video", option: "Stream.Timeshift" } ]
       .map((name) => ({ category: featureOptionCategories.find((entry) => entry.name === name.category), label: name.category + "." + name.option,
         option: featureOptions[name.category]?.find((entry) => entry.name === name.option) }));
@@ -706,60 +717,66 @@ describe("a camera on a host carrying the stack", () => {
     assert.equal(rtspGets(built), 1, "and registers the topic");
   });
 
-  /* Each option takes a value of its own that is not its default, which makes a list read from the wrong option move the sensor or the tiers the recording option
-   * names. The timeshift list names Medium, which the available list leaves out: the camera joins it into the qualities it makes available, which offers Medium and
-   * makes it the best channel available, kept running, buffered and served, beside Low recorded on demand. A retired recording quality beside them reads nothing.
+  /* Each option takes a value of its own that is not its default, which makes a list read from the wrong option move the sensor's tiers or their uses. The view list
+   * names Medium and Low, the record list High and Low, and the timeshift list High and Medium: High is recorded alone and buffered, which states the prebuffer,
+   * Medium is viewed alone and kept running, and Low is viewed and recorded on demand. A retired recording quality and a retired available list beside them read
+   * nothing.
    */
-  test("the available and timeshift qualities a camera's options select reach its hint joined, and the sensor and the recording option its controller is built with",
-    async () => {
+  test("the view, record and timeshift qualities a camera's options select reach its hint as read, and the sensor and the recording option its controller is built " +
+    "with", async () => {
 
-      const { camera, tier } = await buildCamera({ codec: "h265", production: true, stack: "stand-in",
-        userOptions: [ "Enable.Video.Stream.Available=Low", "Enable.Video.Stream.Timeshift=Medium", "Enable.Video.HKSV.Recording.Quality=High" ] });
-      const capabilities = tierController(camera).options?.cameraCapabilities;
-      const sensor = capabilities?.videoSensors[0];
+    const { camera, tier } = await buildCamera({ codec: "h265", production: true, stack: "stand-in",
+      userOptions: [ "Enable.Video.Stream.View=Low,Medium", "Enable.Video.Stream.Record=Low,High", "Enable.Video.Stream.Timeshift=Medium,High",
+        "Enable.Video.HKSV.Recording.Quality=Medium", "Enable.Video.Stream.Available=Medium" ] });
+    const capabilities = tierController(camera).options?.cameraCapabilities;
+    const sensor = capabilities?.videoSensors[0];
 
-      assert.ok(tier && sensor, "the vacuity guard: the camera's controller was built with a video sensor");
-      assert.deepEqual(camera.hints.tierSelection, { available: [ "MEDIUM", "LOW" ], timeshift: ["MEDIUM"] },
-        "the camera reads each option, the timeshifted Medium joined into the available qualities in the tier table's order");
+    assert.ok(tier && sensor, "the vacuity guard: the camera's controller was built with a video sensor");
+    assert.deepEqual(camera.hints.tierSelection, { record: [ "HIGH", "LOW" ], timeshift: [ "HIGH", "MEDIUM" ], view: [ "MEDIUM", "LOW" ] },
+      "the camera reads each option alone, each in the tier table's order");
 
-      const { LOW, MEDIUM } = tier.hap.CameraVideoQuality;
+    const { HIGH, LOW, MEDIUM } = tier.hap.CameraVideoQuality;
 
-      assert.deepEqual(sensor.tiers.map(({ id, keepRunning, quality }) => ({ id, keepRunning, quality })), [
+    assert.deepEqual(tierUses(camera), [
 
-        { id: 1, keepRunning: true, quality: MEDIUM },
-        { id: 2, keepRunning: undefined, quality: LOW }
-      ], "Medium and Low are offered, High is not, and Medium alone is kept running");
-      assert.ok((capabilities.recording !== undefined) && (capabilities.recording !== false), "the vacuity guard: the controller was built with recording options");
+      { id: 0, quality: HIGH, use: "record" },
+      { id: 1, keepRunning: true, quality: MEDIUM, use: "view" },
+      { id: 2, quality: LOW, recordOnDemand: true, use: "both" }
+    ], "High is recorded alone and buffered, Medium is viewed alone and kept running, and Low is viewed and recorded on demand");
+    assert.ok((capabilities.recording !== undefined) && (capabilities.recording !== false), "the vacuity guard: the controller was built with recording options");
 
-      const { shouldRecord, ...recording } = capabilities.recording;
+    const { shouldRecord, ...recording } = capabilities.recording;
 
-      assert.equal(typeof shouldRecord, "function", "the recording option carries the camera's recording switch");
-      assert.deepEqual(recording, { prebuffer: PROTECT_HKSV_PREBUFFER, sensorUUID: sensor.uuid, tiers: [ { id: 1 }, { id: 2, onDemand: true } ] },
-        "and names Medium, the best available, buffered with the prebuffer, and Low on demand");
-      assert.equal(sensor.tiers.some((entry) => "recorded" in entry), false, "and no tier carries a recorded mark");
-    });
+    assert.equal(typeof shouldRecord, "function", "the recording option carries the camera's recording switch");
+    assert.deepEqual(recording, { prebuffer: PROTECT_HKSV_PREBUFFER, sensorUUID: sensor.uuid }, "and states the prebuffer for High, buffered, naming no tiers");
+  });
 
-  /* Each option is scoped to the doorbell alone, which its package camera reads through its doorbell's scope, as it reads every option. The package camera buffers
-   * its channel exactly where its doorbell buffers a channel it records, which makes both state a prebuffer exactly where the doorbell's timeshift list names a
-   * channel it offers, whichever channel that is: a list that leaves out the doorbell's best available channel, an available list the timeshift list fills out, and a
-   * doorbell whose Medium channel is disabled, which leaves Low the best channel it has available where its options make Medium and Low available.
+  /* Each option is scoped to the doorbell alone, which its package camera reads through its doorbell's scope, as it reads every option. The package camera views and
+   * records its channel always, and buffers it exactly where its doorbell buffers a channel it records, which makes both state a prebuffer exactly there, whichever
+   * channel that is: a channel the view and record lists leave out, or the view list alone keeps, buffers nothing, and a doorbell whose Medium channel is disabled
+   * leaves Low the best channel it records where its options make Medium and Low its channels.
    */
   test("the timeshift option reaches the camera's hint and its controller's recording option, and a doorbell's package camera follows its doorbell", async () => {
 
     const withoutMedium = RTSP_CHANNELS.map((channel) => ({ ...channel, enabled: channel.name !== "Medium" }));
     const cases: { buffers: boolean; channels?: ProtectCameraChannelConfig[]; label: string; timeshift: Nullable<string[]>; userOptions: string[] }[] = [
 
-      { buffers: false, label: "the option off", timeshift: null, userOptions: [] },
+      { buffers: true, label: "the defaults", timeshift: [ "HIGH", "MEDIUM", "LOW" ], userOptions: [] },
+      { buffers: false, label: "the option off", timeshift: null, userOptions: ["Disable.Video.Stream.Timeshift.0A0B0C000001"] },
       { buffers: true, label: "every quality", timeshift: [ "HIGH", "MEDIUM", "LOW" ], userOptions: ["Enable.Video.Stream.Timeshift.0A0B0C000001"] },
       { buffers: true, label: "High alone", timeshift: ["HIGH"], userOptions: ["Enable.Video.Stream.Timeshift.0A0B0C000001=High"] },
       { buffers: true, label: "Low alone", timeshift: ["LOW"], userOptions: ["Enable.Video.Stream.Timeshift.0A0B0C000001=Low"] },
       { buffers: false, label: "an emptied list", timeshift: [], userOptions: ["Enable.Video.Stream.Timeshift.0A0B0C000001="] },
-      { buffers: true, label: "Low available and listed", timeshift: ["LOW"],
-        userOptions: [ "Enable.Video.Stream.Available.0A0B0C000001=Low", "Enable.Video.Stream.Timeshift.0A0B0C000001=Low" ] },
-      { buffers: true, label: "High listed with Low alone available", timeshift: ["HIGH"],
-        userOptions: [ "Enable.Video.Stream.Available.0A0B0C000001=Low", "Enable.Video.Stream.Timeshift.0A0B0C000001=High" ] },
-      { buffers: true, channels: [ ...withoutMedium, PACKAGE_CHANNEL ], label: "Low listed with Medium available on a doorbell whose Medium is disabled",
-        timeshift: ["LOW"], userOptions: [ "Enable.Video.Stream.Available.0A0B0C000001=Medium", "Enable.Video.Stream.Timeshift.0A0B0C000001=Low" ] }
+      { buffers: true, label: "Low viewed, recorded and listed", timeshift: ["LOW"], userOptions: [ "Enable.Video.Stream.View.0A0B0C000001=Low",
+        "Enable.Video.Stream.Record.0A0B0C000001=Low", "Enable.Video.Stream.Timeshift.0A0B0C000001=Low" ] },
+      { buffers: false, label: "High listed with Low alone viewed and recorded", timeshift: ["HIGH"], userOptions: [ "Enable.Video.Stream.View.0A0B0C000001=Low",
+        "Enable.Video.Stream.Record.0A0B0C000001=Low", "Enable.Video.Stream.Timeshift.0A0B0C000001=High" ] },
+      { buffers: false, label: "High listed and viewed with Low alone recorded", timeshift: ["HIGH"],
+        userOptions: [ "Enable.Video.Stream.Record.0A0B0C000001=Low", "Enable.Video.Stream.Timeshift.0A0B0C000001=High" ] },
+      { buffers: true, channels: [ ...withoutMedium, PACKAGE_CHANNEL ],
+        label: "Low listed with Medium and Low viewed and recorded on a doorbell whose Medium is disabled", timeshift: ["LOW"],
+        userOptions: [ "Enable.Video.Stream.View.0A0B0C000001=Medium,Low", "Enable.Video.Stream.Record.0A0B0C000001=Medium,Low",
+          "Enable.Video.Stream.Timeshift.0A0B0C000001=Low" ] }
     ];
 
     for(const { buffers, channels, label, timeshift, userOptions } of cases) {
@@ -782,39 +799,51 @@ describe("a camera on a host carrying the stack", () => {
           label + ": and " + owner + "'s controller " + (buffers ? "buffers a tier with the prebuffer" : "records every tier on demand"));
       }
 
-      const packageRecording = tierController(packageCamera).options?.cameraCapabilities.recording;
-
-      assert.deepEqual((packageRecording === false) ? undefined : packageRecording?.tiers, [buffers ? { id: 3 } : { id: 3, onDemand: true }],
-        label + ": the package camera's one tier is buffered exactly where its doorbell buffers one");
+      assert.deepEqual(tierUses(packageCamera).map(({ quality: _quality, ...entry }) => entry),
+        [buffers ? { id: 3, keepRunning: true, use: "both" } : { id: 3, recordOnDemand: true, use: "both" }],
+        label + ": the package camera's one tier is viewed and recorded, and buffered exactly where its doorbell buffers one");
     }
   });
 
   // The debug option turns the camera's debug lines on, and the camera's logger writes a debug line it lets through at warn.
-  test("the establishment's debug line names the offered channels alone and the recorded ones", async () => {
+  test("the establishment's debug line names the viewed channels and the recorded ones", async () => {
 
     const { logEntries } = await buildCamera({ codec: "h265", production: true, stack: "stand-in",
-      userOptions: [ "Enable.Log.Debug", "Enable.Video.Stream.Available=High,Low" ] });
+      userOptions: [ "Enable.Log.Debug", "Enable.Video.Stream.View=High,Low", "Enable.Video.Stream.Record=High,Medium", "Enable.Video.Stream.Timeshift=High,Low" ] });
 
     assert.equal(logCount(logEntries, "warn", "Using HAP-NodeJS's multi-tier camera stack for this camera, streaming from 1920x1080@30fps (High), " +
-      "640x360@15fps (Low) and recording from 1920x1080@30fps (High), 640x360@15fps (Low) [HEVC]."), 1,
-    "Medium is not named, and High and Low are each named as a recorded channel");
+      "640x360@15fps (Low) and recording from 1920x1080@30fps (High), 1280x720@30fps (Medium) [HEVC]."), 1,
+    "High and Low are named as viewed channels, and High and Medium as recorded ones");
   });
 
-  /* The offered list's line is written where the qualities the camera makes available, the timeshift list's among them, leave any out, and the timeshift line
-   * wherever any channel is kept running. No line names a channel HomeKit Secure Video records, which a retired recording quality leaves as it is.
+  /* Each list's line is written where the list names fewer than every quality, in the order view, record and then timeshift: the view line names each channel
+   * HomeKit views and the record line each channel it records, each with the channel the list falls back on where it names none the camera has, and the timeshift
+   * line names each channel kept running, or tells that none is. No line names a channel HomeKit Secure Video records under a retired option, and a retired
+   * recording quality or available list leaves the camera as it is at the defaults.
    */
-  test("each native streaming quality list is told at info where it departs from its default, and nothing is told at the defaults", async () => {
+  test("each native streaming quality list is told at info where it departs from its default, in order, and nothing is told at the defaults", async () => {
 
     const cases: { label: string; lines: string[]; userOptions: string[] }[] = [
 
       { label: "the defaults", lines: [], userOptions: [] },
-      { label: "a narrowed offered list", lines: ["Native streaming is configured to offer only: High, Low."], userOptions: ["Enable.Video.Stream.Available=High,Low"] },
-      { label: "a timeshift list", lines: ["Native streaming is configured to timeshift: High, Low."], userOptions: ["Enable.Video.Stream.Timeshift=High,Low"] },
-      { label: "a narrowed offered list the timeshift list fills out", lines: ["Native streaming is configured to timeshift: Medium."],
-        userOptions: [ "Enable.Video.Stream.Available=High,Low", "Enable.Video.Stream.Timeshift=Medium" ] },
-      { label: "a narrowed offered list beside a timeshift list", lines: [ "Native streaming is configured to offer only: Medium, Low.",
-        "Native streaming is configured to timeshift: Low." ], userOptions: [ "Enable.Video.Stream.Available=Medium", "Enable.Video.Stream.Timeshift=Low" ] },
-      { label: "a retired recording quality", lines: [], userOptions: ["Enable.Video.HKSV.Recording.Quality=Medium"] }
+      { label: "a narrowed view list", lines: ["Native streaming is configured to view only: High, Low."], userOptions: ["Enable.Video.Stream.View=High,Low"] },
+      { label: "a narrowed record list", lines: ["Native streaming is configured to record only: Medium."], userOptions: ["Enable.Video.Stream.Record=Medium"] },
+      { label: "an emptied view list, which views the best channel", lines: ["Native streaming is configured to view only: High."],
+        userOptions: ["Enable.Video.Stream.View="] },
+      { label: "a disabled record list, which records the best channel", lines: ["Native streaming is configured to record only: High."],
+        userOptions: ["Disable.Video.Stream.Record"] },
+      { label: "a view list naming Low alone beside an emptied record list, which records the best channel", lines: [ "Native streaming is configured to view only: Low.",
+        "Native streaming is configured to record only: High." ], userOptions: [ "Enable.Video.Stream.View=Low", "Enable.Video.Stream.Record=" ] },
+      { label: "narrowed view and record lists with timeshifting off", lines: [ "Native streaming is configured to view only: High, Low.",
+        "Native streaming is configured to record only: Medium.", "Native streaming is configured to stream on demand." ],
+      userOptions: [ "Enable.Video.Stream.Record=Medium", "Disable.Video.Stream.Timeshift", "Enable.Video.Stream.View=High,Low" ] },
+      { label: "a narrowed timeshift list", lines: ["Native streaming is configured to timeshift only: High, Low."],
+        userOptions: ["Enable.Video.Stream.Timeshift=High,Low"] },
+      { label: "a narrowed view list beside a timeshift list", lines: [ "Native streaming is configured to view only: Medium.",
+        "Native streaming is configured to timeshift only: Low." ], userOptions: [ "Enable.Video.Stream.View=Medium", "Enable.Video.Stream.Timeshift=Low" ] },
+      { label: "timeshifting off", lines: ["Native streaming is configured to stream on demand."], userOptions: ["Disable.Video.Stream.Timeshift"] },
+      { label: "a retired recording quality", lines: [], userOptions: ["Enable.Video.HKSV.Recording.Quality=Medium"] },
+      { label: "a retired available list", lines: [], userOptions: ["Enable.Video.Stream.Available=High,Low"] }
     ];
 
     for(const { label, lines, userOptions } of cases) {
@@ -829,30 +858,32 @@ describe("a camera on a host carrying the stack", () => {
     }
   });
 
-  /* The timeshift line names the channels that feed a timeshift buffer, in rank order, and is written wherever any channel does, since by default none does. A list
-   * that keeps nothing running writes nothing, as the option off does, and so does one naming only a quality the camera has no channel for. A quality the timeshift
-   * list names is always available, which offers and keeps it though the available list leaves it out. A camera with no channel enabled describes a sensor with no
-   * tier, which the stack refuses as HAP-NodeJS does, and the camera falls back to the single-tier camera stack, which writes no timeshift line.
+  /* Every quality is timeshifted by default, which writes no timeshift line. A narrowed list names the channels that feed a timeshift buffer, in rank order, and a
+   * list that keeps nothing running tells that the camera streams on demand, whether the option is off, the list is emptied, or it names only a quality the camera
+   * has no channel for or uses for nothing. A camera with no channel enabled describes a sensor with no tier, which the stack refuses as HAP-NodeJS does, and the
+   * camera falls back to the single-tier camera stack, which writes no timeshift line.
    */
-  test("the timeshift line names the channels kept running wherever any is, and nothing is told where none is", async () => {
+  test("the timeshift line is told where the timeshift list departs from its default, naming the channels kept running or telling that none is", async () => {
 
     const withoutMedium = RTSP_CHANNELS.filter((channel) => channel.name !== "Medium");
     const disabled = RTSP_CHANNELS.map((channel) => ({ ...channel, enabled: false }));
+    const onDemand = "Native streaming is configured to stream on demand.";
     const cases: { channels?: ProtectCameraChannelConfig[]; fallsBack?: true; label: string; line: Nullable<string>; userOptions: string[] }[] = [
 
-      { label: "the option off", line: null, userOptions: [] },
-      { channels: disabled, fallsBack: true, label: "the option off with every channel disabled", line: null, userOptions: [] },
+      { label: "the defaults", line: null, userOptions: [] },
+      { channels: disabled, fallsBack: true, label: "the defaults with every channel disabled", line: null, userOptions: [] },
       { channels: disabled, fallsBack: true, label: "an emptied list with every channel disabled", line: null, userOptions: ["Enable.Video.Stream.Timeshift="] },
-      { label: "every quality", line: "Native streaming is configured to timeshift: High, Medium, Low.", userOptions: ["Enable.Video.Stream.Timeshift"] },
-      { label: "Low and High listed out of rank order", line: "Native streaming is configured to timeshift: High, Low.",
+      { label: "every quality listed", line: null, userOptions: ["Enable.Video.Stream.Timeshift"] },
+      { label: "Low and High listed out of rank order", line: "Native streaming is configured to timeshift only: High, Low.",
         userOptions: ["Enable.Video.Stream.Timeshift=Low,High"] },
-      { label: "Low alone, High recorded on demand", line: "Native streaming is configured to timeshift: Low.", userOptions: ["Enable.Video.Stream.Timeshift=Low"] },
-      { label: "High alone, the best channel", line: "Native streaming is configured to timeshift: High.", userOptions: ["Enable.Video.Stream.Timeshift=High"] },
-      { label: "Medium alone", line: "Native streaming is configured to timeshift: Medium.", userOptions: ["Enable.Video.Stream.Timeshift=Medium"] },
-      { label: "an emptied list", line: null, userOptions: ["Enable.Video.Stream.Timeshift="] },
-      { label: "a listed quality the available list leaves out", line: "Native streaming is configured to timeshift: Medium.",
-        userOptions: [ "Enable.Video.Stream.Available=High", "Enable.Video.Stream.Timeshift=Medium" ] },
-      { channels: withoutMedium, label: "a listed quality the camera has no channel for", line: null, userOptions: ["Enable.Video.Stream.Timeshift=Medium"] }
+      { label: "Low alone, High recorded on demand", line: "Native streaming is configured to timeshift only: Low.", userOptions: ["Enable.Video.Stream.Timeshift=Low"] },
+      { label: "High alone, the best channel", line: "Native streaming is configured to timeshift only: High.", userOptions: ["Enable.Video.Stream.Timeshift=High"] },
+      { label: "Medium alone", line: "Native streaming is configured to timeshift only: Medium.", userOptions: ["Enable.Video.Stream.Timeshift=Medium"] },
+      { label: "the option off", line: onDemand, userOptions: ["Disable.Video.Stream.Timeshift"] },
+      { label: "an emptied list", line: onDemand, userOptions: ["Enable.Video.Stream.Timeshift="] },
+      { label: "a listed quality on a channel neither the view nor the record list names", line: onDemand,
+        userOptions: [ "Enable.Video.Stream.View=High", "Enable.Video.Stream.Record=High", "Enable.Video.Stream.Timeshift=Medium" ] },
+      { channels: withoutMedium, label: "a listed quality the camera has no channel for", line: onDemand, userOptions: ["Enable.Video.Stream.Timeshift=Medium"] }
     ];
 
     for(const { channels, fallsBack = false, label, line, userOptions } of cases) {
@@ -864,12 +895,9 @@ describe("a camera on a host carrying the stack", () => {
         ": the vacuity guard: the camera stands on the stack"));
       assert.equal(logCount(logEntries, "warn", "Unable to set this camera up with the modern iOS 27 HomeKit camera support"), fallsBack ? 1 : 0,
         label + ": the stack refuses a sensor with no tier alone");
-      assert.equal(logCount(logEntries, "info", "Native streaming is configured to timeshift"), (line === null) ? 0 : 1, label + ": one timeshift line or none");
-
-      if(line !== null) {
-
-        assert.equal(logCount(logEntries, "info", line), 1, label + ": the timeshift line");
-      }
+      assert.deepEqual(logEntries.filter(({ level }) => level === "info").map((entry) => formatLogEntry(entry))
+        .filter((entry) => [ "configured to timeshift", onDemand ].some((phrase) => entry.includes(phrase)))
+        .map((entry) => entry.slice(entry.indexOf("Native streaming"))), (line === null) ? [] : [line], label + ": the timeshift line, or none");
     }
   });
 
@@ -1290,14 +1318,19 @@ describe("a camera on HAP-NodeJS's own multi-tier camera stack", () => {
     }
   });
 
-  test("HAP-NodeJS builds a sensor at the defaults, one offering the best channel alone with nothing available, one serving Medium as the best available, one " +
-    "serving Low alone timeshifted, and one keeping every quality running", { skip: REAL_TIER_STACK_SKIP }, async () => {
+  test("HAP-NodeJS builds a sensor at the defaults, one using the best channel alone with the view and record lists disabled, one serving Medium as the best used, " +
+    "one recording a channel alone or viewing one alone, one serving Low alone timeshifted, and one keeping every quality running", { skip: REAL_TIER_STACK_SKIP },
+  async () => {
 
     const cases: { label: string; userOptions: string[] }[] = [
 
-      { label: "the defaults, recording every tier on demand", userOptions: [] },
-      { label: "nothing available, the best channel offered alone", userOptions: ["Disable.Video.Stream.Available"] },
-      { label: "Medium the best available and kept running", userOptions: [ "Enable.Video.Stream.Available=Medium,Low", "Enable.Video.Stream.Timeshift=Medium" ] },
+      { label: "the defaults, keeping every tier running", userOptions: [] },
+      { label: "the view and record lists disabled, the best channel viewed and recorded alone",
+        userOptions: [ "Disable.Video.Stream.View", "Disable.Video.Stream.Record" ] },
+      { label: "Medium the best used and kept running", userOptions: [ "Enable.Video.Stream.View=Medium,Low", "Enable.Video.Stream.Record=Medium,Low",
+        "Enable.Video.Stream.Timeshift=Medium" ] },
+      { label: "High recorded alone and timeshifted", userOptions: [ "Enable.Video.Stream.View=Medium,Low", "Enable.Video.Stream.Timeshift=High" ] },
+      { label: "High viewed alone and timeshifted", userOptions: [ "Enable.Video.Stream.Record=Medium,Low", "Enable.Video.Stream.Timeshift=High" ] },
       { label: "Low alone timeshifted, buffered and served beside High and Medium on demand", userOptions: ["Enable.Video.Stream.Timeshift=Low"] },
       { label: "every quality timeshifted", userOptions: ["Enable.Video.Stream.Timeshift"] }
     ];

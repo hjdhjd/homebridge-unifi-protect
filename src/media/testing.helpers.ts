@@ -5,7 +5,8 @@
  * This file owns the doubles the streaming, recording, timeshift, and snapshot tests drive: TestCameraHost, the reusable stand-in for the camera-host contract the
  * media classes read their configuration and channel selection through, plus the fMP4 fragment builders, the splitter for a fragment HBPU's builder made, the one
  * media Segment builder every suite and double feeds a livestream through, the livestream-subscription doubles that feed a real timeshift buffer without a
- * controller or an FFmpeg process, and the teardown that ends every FFmpeg process double a row's factories left running.
+ * controller or an FFmpeg process, the stream-quality selection builder the multi-tier camera stack's suites share, and the teardown that ends every FFmpeg process
+ * double a row's factories left running.
  * The fragment builders compose genuine boxes through homebridge-plugin-utils' real writers, so what a buffer parses here is what it would parse on the wire, and the
  * controllable livestream double exposes the steering a recovery or discontinuity test needs.
  *
@@ -31,12 +32,29 @@ import type { ProtectAccessory } from "../types.ts";
 import type { ProtectCameraHints } from "../devices/cameras/camera.ts";
 import type { ProtectNvr } from "../nvr/nvr.ts";
 import type { ProtectPlatform } from "../platform.ts";
+import { STREAM_QUALITY_TIERS } from "../options.ts";
 import type { StreamingDelegate } from "./stream-delegate.ts";
 import type { TestProtectAccessory } from "../testing.helpers.ts";
 import type { TestProtectNvr } from "../nvr/testing.helpers.ts";
 import { TestTalkbackFactory } from "unifi-protect/testing";
+import type { TierSelection } from "./stream-tier-policy.ts";
 import { makeCameraConfig } from "../devices/testing.helpers.ts";
 import { makeTestNvr } from "../nvr/testing.helpers.ts";
+
+/**
+ * Build a stream-quality selection for a camera on HAP-NodeJS's multi-tier camera stack: each list a row names, as it names it, and every quality viewed and recorded
+ * with the timeshift option off, which keeps no channel running, wherever it names none.
+ *
+ * @param lists - The view, record and timeshift lists a row names, a timeshift list of null standing for the option off.
+ *
+ * @returns The selection.
+ */
+export function makeTierSelection(lists: Partial<TierSelection> = {}): TierSelection {
+
+  const every = STREAM_QUALITY_TIERS.map(({ tier }) => tier);
+
+  return { record: lists.record ?? every, timeshift: lists.timeshift ?? null, view: lists.view ?? every };
+}
 
 /* The reusable camera-host test double: the small stand-in every media-delegate test constructs a delegate against, in place of a full ProtectCamera. The
  * ProtectCameraHost interface segregation (the dependency-inversion boundary on the camera side of the media stack) exists precisely so the streaming, recording,
@@ -76,9 +94,9 @@ export class TestCameraHost implements ProtectCameraHost {
   // holds unchanged; a test about the no-RTSP population flips it.
   public hasRtspStream = true;
 
-  // A complete neutral ProtectCameraHints literal - every boolean false, every number 0, every string empty, no custom name, the nested cropOptions zeroed, and the
-  // tier selection the catalog's defaults make, every quality available and the timeshift option off, which keeps nothing running and records on demand. A delegate
-  // reads a fully populated hint bag with no behavior turned on, and a camera on the multi-tier camera stack offers every channel (crop false is required for the
+  // A complete neutral ProtectCameraHints literal - every boolean false, every number 0, every string empty, no custom name, the nested cropOptions zeroed, and a
+  // tier selection that views and records every quality with the timeshift option off, which keeps nothing running and records on demand. A delegate reads a fully
+  // populated hint bag with no behavior turned on, and a camera on the multi-tier camera stack views and records every channel (crop false is required for the
   // two-sided snapshot test, which must NOT enter the crop pass).
   public hints: ProtectCameraHints = {
 
@@ -105,7 +123,7 @@ export class TestCameraHost implements ProtectCameraHost {
     smartOccupancy: [],
     standalone: false,
     substrateDefault: "",
-    tierSelection: { available: [ "HIGH", "MEDIUM", "LOW" ], timeshift: null },
+    tierSelection: makeTierSelection(),
     transcode: false,
     transcodeBitrate: 0,
     transcodeHighLatency: false,
