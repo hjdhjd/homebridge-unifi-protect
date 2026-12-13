@@ -1009,6 +1009,37 @@ describe("a camera on a host carrying the stack", () => {
 
     assert.equal(stream.isRecordingTransmitting, true, "and a recording starts");
   });
+
+  // A write turning the switch off and one turning it on again, sent together, can land within one turn, ahead of the end of the recording in flight.
+  test("the HKSV recording switch turned off and on again within one turn ends the recording in flight, and the next recording records", async () => {
+
+    const { camera } = await buildCamera({ codec: "h265", production: true, stack: "stand-in", userOptions: ["Enable.Video.HKSV.Recording.Switch"] });
+    const control = tierController(camera);
+    const { stream } = camera;
+    const on = camera.accessory.getServiceById(Service.Switch, ProtectReservedNames.SWITCH_HKSV_RECORDING)?.getCharacteristic(Characteristic.On);
+    const outcomes: string[] = [];
+
+    assert.ok(stream && on, "the camera holds its delegate and stands its HKSV recording switch");
+
+    control.on("recording-ended", (end: { outcome: string }) => outcomes.push(end.outcome));
+    control.startRecording({ streamId: 1 });
+
+    const answered = camera.hksvRecordingSignal;
+    const writes = [ triggerSet(on, false), triggerSet(on, true) ];
+
+    assert.deepEqual([ answered.aborted, camera.hksvRecordingSignal.aborted, outcomes ], [ true, false, [] ],
+      "the vacuity guard: the writes landed within the turn, aborting the recording's signal and putting a fresh one in place, ahead of the recording's end");
+
+    await Promise.all(writes);
+    await settle();
+
+    assert.deepEqual(outcomes, ["aborted"], "the recording in flight ends with the outcome aborted, its signal staying aborted");
+    assert.equal(stream.isRecordingTransmitting, false, "which leaves nothing in flight");
+
+    control.startRecording({ streamId: 2 });
+
+    assert.equal(stream.isRecordingTransmitting, true, "and the next recording records on the fresh signal");
+  });
 });
 
 describe("a camera on the stack whose adoption moves", () => {

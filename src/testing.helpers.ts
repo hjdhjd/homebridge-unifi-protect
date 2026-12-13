@@ -24,11 +24,11 @@
  * *.fixtures.ts, and *.test.ts from the emitted dist/, so none of the rig reaches the published package.
  */
 import { AudioRecordingCodecType, AudioRecordingSamplerate, ChangeReason, H264Level, H264Profile, MediaContainerType, SRTPCryptoSuites,
-  VideoCodecType } from "homebridge-plugin-utils";
+  VideoCodecType, onAbort } from "homebridge-plugin-utils";
 import type { CameraController, CameraControllerOptions, CharacteristicValue, Controller, ControllerServiceMap, HAP, Resolution, WithUUID } from "homebridge";
 import type { CameraControllerCapabilitiesOptions, CameraKeyframe, CameraLiveView, CameraProblem, CameraRecordingEnd, CameraRecordingStart, CameraRecordingTierIds,
-  CameraSnapshotRefusal, CameraSnapshotRequest, CameraSourceState, CameraVideoTierOptions, OperatingModeChange, TalkbackSink, Talker, TierDemandReason, TierStream,
-  TierStreamStatistics } from "@homebridge/hap-nodejs";
+  CameraSnapshotRefusal, CameraSnapshotRequest, CameraSourceState, CameraTierUse, CameraVideoTierOptions, OperatingModeChange, TalkbackSink, Talker, TierDemandReason,
+  TierStream, TierStreamStatistics } from "@homebridge/hap-nodejs";
 import type { ControllerIdentity, SnapshotLivestream, StreamingDelegate, StreamingDelegateFactory } from "./media/stream-delegate.ts";
 import type { DeepPartial, DeviceSelectors, ProtectCameraConfig, ProtectChimeConfig, ProtectFobConfig, ProtectLightConfig, ProtectNvrBootstrap, ProtectNvrConfig,
   ProtectNvrLiveviewConfig, ProtectRelayConfig, ProtectRingtoneConfig, ProtectSensorConfig, ProtectState, ProtectStateRecord, ProtectViewerConfig, StateModelKey,
@@ -1225,20 +1225,56 @@ const TIER_RESET_CHANGES: readonly Pick<OperatingModeChange, "field" | "value">[
 // The video qualities the stack names, at HAP-NodeJS's own values, which the stand-in HAP carries and its refusals name a quality by.
 const TIER_VIDEO_QUALITY = { HIGH: 2, HIGHEST: 1, LOW: 4, MEDIUM: 3 } as const;
 
-/* The tiers a camera on the stack records, as HAP-NodeJS settles them from its first sensor and its recording option, each by its identifier and mapped to whether it
- * is buffered: none where the option is false, and otherwise each tier of the sensor whose use is 'both' or 'record', a tier stating none taken as 'both', in the
- * sensor's order. A recorded tier is buffered where the option states a prebuffer and the tier does not state recordOnDemand true, and on demand otherwise. Ahead of
- * that, each refusal HAP-NodeJS makes of the sensor throws its TypeError, in the order HAP-NodeJS reads them and in its words: a sensor with no tier, then for each
- * tier in the sensor's order a keepRunning on a tier whose use is 'record' and a recordOnDemand on one whose use is 'view', then a sensor whose every tier's use is
- * 'record', and, where the camera records, a sensor whose every tier's use is 'view' and two recorded tiers of one quality, the first two in the sensor's order.
+// One recording a stand-in controller holds until its end: what its start carried, and the listener its signal holds for it where it was answered with one.
+interface StandInRecordingEntry {
+
+  listening?: Disposable;
+  readonly start: Omit<CameraRecordingStart, "sensorUUID" | "tierIds">;
+}
+
+// The recording a stand-in controller settles from its options: each tier the camera records by its identifier, mapped to whether it is buffered, and the tier a
+// hub's recording is served from, none for a camera that records nothing.
+interface StandInRecording {
+
+  readonly recorded: ReadonlyMap<number, boolean>;
+  readonly served: number | undefined;
+}
+
+/* The best of the tiers given, as HAP-NodeJS's bestStreamTier ranks them, which HAP-NodeJS exports nowhere: the one with the most pixels, the higher bitrate deciding
+ * between two of one size, and the earlier given between two alike in size and bitrate.
  */
-function settleRecordedTiers(capabilities: CameraControllerCapabilitiesOptions["cameraCapabilities"]): ReadonlyMap<number, boolean> {
+function bestTier(tiers: readonly CameraVideoTierOptions[]): CameraVideoTierOptions | undefined {
+
+  return tiers.reduce<CameraVideoTierOptions | undefined>((best, tier) => {
+
+    if(!best) {
+
+      return tier;
+    }
+
+    const pixels = tier.width * tier.height;
+    const bestPixels = best.width * best.height;
+
+    return ((pixels > bestPixels) || ((pixels === bestPixels) && (tier.bitrate > best.bitrate))) ? tier : best;
+  }, undefined);
+}
+
+/* The recording a camera on the stack settles, as HAP-NodeJS's recordedOf settles it from the camera's first sensor and its recording option: none where the option
+ * is false, and otherwise each tier of the sensor whose use is 'both' or 'record', a tier stating none taken as 'both', in the sensor's order, each by its identifier
+ * and mapped to whether it is buffered, and the served tier. A recorded tier is buffered where the option states a prebuffer and the tier does not state
+ * recordOnDemand true, and on demand otherwise. The served tier is the best buffered recorded tier, or the best recorded tier where none is buffered, ranked as
+ * bestTier ranks them. Ahead of that, each refusal HAP-NodeJS makes of the sensor throws its TypeError, in the order HAP-NodeJS reads them and in its words: a sensor
+ * with no tier, then for each tier in the sensor's order a keepRunning on a tier whose use is 'record' and a recordOnDemand on one whose use is 'view', then a sensor
+ * whose every tier's use is 'record', and, where the camera records, a sensor whose every tier's use is 'view' and two recorded tiers of one quality, the first two in
+ * the sensor's order.
+ */
+function settleRecordedTiers(capabilities: CameraControllerCapabilitiesOptions["cameraCapabilities"]): StandInRecording {
 
   const { recording, videoSensors: [sensor] } = capabilities;
 
   if(!sensor) {
 
-    return new Map();
+    return { recorded: new Map(), served: undefined };
   }
 
   const sensorUUID = sensor.uuid.toLowerCase();
@@ -1275,7 +1311,7 @@ function settleRecordedTiers(capabilities: CameraControllerCapabilitiesOptions["
 
   if(recording === false) {
 
-    return new Map();
+    return { recorded: new Map(), served: undefined };
   }
 
   const recordedTiers = tiers.filter(({ use }) => use !== "view");
@@ -1305,8 +1341,9 @@ function settleRecordedTiers(capabilities: CameraControllerCapabilitiesOptions["
 
   const prebuffer = recording?.prebuffer;
   const buffers = (prebuffer === true) || ((typeof prebuffer === "number") && (prebuffer > 0));
+  const recorded = new Map(recordedTiers.map(({ id, recordOnDemand }) => [ id, buffers && (recordOnDemand !== true) ]));
 
-  return new Map(recordedTiers.map(({ id, recordOnDemand }) => [ id, buffers && (recordOnDemand !== true) ]));
+  return { recorded, served: (bestTier(recordedTiers.filter(({ id }) => recorded.get(id) === true)) ?? bestTier(recordedTiers))?.id };
 }
 
 /**
@@ -1317,8 +1354,8 @@ function settleRecordedTiers(capabilities: CameraControllerCapabilitiesOptions["
  * each, and releases each stream it handed out, as the camera leaves service, its source stated away or its accessory unpublished, as HAP-NodeJS does. HAP's
  * accessory configures and removes it as a controller, resetting it as it removes it, and it builds no services. Built from the options of a camera without the
  * stack, it keeps them under `legacy`, the field HAP-NodeJS keeps them in. Built for the stack, its construction throws the refusal a row sets on its host, then each
- * refusal of the sensor settleRecordedTiers makes, and then the refusal of a camera without a motion sensor, in that order and in HAP-NodeJS's words, as HAP-NodeJS's
- * does.
+ * refusal of the sensor settleRecordedTiers makes, and then the refusal of a camera that records without a motion sensor, in that order and in HAP-NodeJS's words,
+ * as HAP-NodeJS's does.
  */
 export class TestTierController extends EventEmitter implements Controller {
 
@@ -1344,12 +1381,15 @@ export class TestTierController extends EventEmitter implements Controller {
   // Each tier stream a row's demand handed the delegate, in order.
   public readonly streams: TestTierStream[] = [];
 
-  // The live views a row started and has not ended, by their session, and the recordings, by their stream, each of which the camera's leaving service ends.
+  // The live views a row started and has not ended, by their session, and the recordings, by their stream, each of which the camera's leaving service ends. Each
+  // recording holds what its start carried and, where it was answered with a signal, the listener the signal holds for it, which its end removes.
   readonly #liveViews = new Map<string, TestLiveView>();
-  readonly #recordings = new Map<number, Omit<CameraRecordingStart, "sensorUUID" | "tierIds">>();
+  readonly #recordings = new Map<number, StandInRecordingEntry>();
 
-  // The tiers the camera records, each mapped to whether it is buffered, as settleRecordedTiers settles them. None for a camera built without the stack.
+  // The tiers the camera records, each mapped to whether it is buffered, and the tier a hub's recording is served from, as settleRecordedTiers settles them. None for
+  // a camera built without the stack.
   readonly #recorded: ReadonlyMap<number, boolean>;
+  readonly #served: number | undefined;
 
   // Whether the camera's source was last stated away, and whether its accessory has been unpublished, each of which takes the camera out of service.
   #sourceAway = false;
@@ -1364,6 +1404,7 @@ export class TestTierController extends EventEmitter implements Controller {
       this.legacy = options;
       this.options = null;
       this.#recorded = new Map();
+      this.#served = undefined;
 
       return;
     }
@@ -1373,9 +1414,13 @@ export class TestTierController extends EventEmitter implements Controller {
       throw refusal;
     }
 
-    this.#recorded = settleRecordedTiers(options.cameraCapabilities);
+    const { recorded, served } = settleRecordedTiers(options.cameraCapabilities);
 
-    if(!options.sensors?.motion) {
+    this.#recorded = recorded;
+    this.#served = served;
+
+    // A hub starts a camera's recordings at motion, which is why HAP-NodeJS refuses a camera with no motion sensor only where it records.
+    if((options.cameraCapabilities.recording !== false) && !options.sensors?.motion) {
 
       throw new TypeError("A camera with the camera capabilities block that records needs a motion sensor in its sensors option, since a hub starts its recordings at " +
         "motion.");
@@ -1417,6 +1462,20 @@ export class TestTierController extends EventEmitter implements Controller {
     return tierIds as CameraRecordingTierIds;
   }
 
+  /* Whether a tier's stream carries the sensor's sound, as HAP-NodeJS's validateVideoSensors settles it from the source the sensor's audio states, 'tier' where it
+   * states none: the sound's tier carries it, the served tier under 'shared' on a camera that records and the best tier a viewer is offered otherwise, and under
+   * 'tier' each tier whose use is not 'record' and the served tier carry it too.
+   */
+  #carriesSound(tierId: number, use: CameraTierUse): boolean {
+
+    const sensor = this.#capabilities.videoSensors[0];
+    const source = sensor?.audio.source ?? "tier";
+    const offered: readonly CameraVideoTierOptions[] = sensor?.tiers.filter((tier) => tier.use !== "record") ?? [];
+    const soundTierId = ((source === "shared") && (this.#served !== undefined)) ? this.#served : bestTier(offered)?.id;
+
+    return (tierId === soundTierId) || ((source === "tier") && ((use !== "record") || (tierId === this.#served)));
+  }
+
   // Raise an operating-mode change, the recording switch reading what the row set ahead of it.
   public changeOperatingMode(change: OperatingModeChange): void {
 
@@ -1438,9 +1497,11 @@ export class TestTierController extends EventEmitter implements Controller {
     return "camera";
   }
 
-  // Raise a tier's demand as the stack raises it for its first consumer, handing the delegate a stream for the sensor's tier of that identifier. The tier carries its
-  // use as the camera settled it, the use it states or 'both' on a recorded tier stating none and 'view' on every other, and reads recordOnDemand exactly where the
-  // camera records it on demand, as HAP-NodeJS settles each.
+  /* Raise a tier's demand as the stack raises it for its first consumer, handing the delegate a stream for the sensor's tier of that identifier. The tier carries its
+   * use as the camera settled it, the use it states or 'both' on a recorded tier stating none and 'view' on every other, reads recordOnDemand exactly where the
+   * camera records it on demand, and carries the sensor's sound exactly where HAP-NodeJS settles it, as HAP-NodeJS settles each. The sound is read from the source
+   * the sensor's audio states and the served tier the stand-in settles for itself, never from the plugin's own reading of them.
+   */
   public demand(tierId: number): TestTierStream {
 
     const tier = this.#capabilities.videoSensors[0]?.tiers.find(({ id }) => id === tierId);
@@ -1451,6 +1512,7 @@ export class TestTierController extends EventEmitter implements Controller {
     }
 
     const buffered = this.#recorded.get(tier.id);
+    const use = (buffered === undefined) ? "view" : (tier.use ?? "both");
 
     /* A demand of a tier the camera records on demand reads as a recording's, as HAP-NodeJS's keeper raises it at a hub's open, and one of a tier it buffers, or of a
      * tier marked to keep running, reads as kept running, as the stack keeps each running. Every other demand is a view's. HAP-NodeJS reads a view's demand of any
@@ -1458,8 +1520,8 @@ export class TestTierController extends EventEmitter implements Controller {
      * reads no demand's reason.
      */
     const stream = new TestTierStream({ keepRunning: false, peakBitrate: tier.bitrate, ...tier, recordOnDemand: buffered === false, sensorUUID: this.#sensorUUID,
-      sound: true, use: (buffered === undefined) ? "view" : (tier.use ?? "both") }, (buffered === false) ? "recording" :
-      (((buffered === true) || (tier.keepRunning === true)) ? "keepRunning" : "view"));
+      sound: this.#carriesSound(tier.id, use), use }, (buffered === false) ? "recording" : (((buffered === true) || (tier.keepRunning === true)) ? "keepRunning" :
+      "view"));
 
     this.streams.push(stream);
     void this.#capabilities.streaming.delegate.tierDemandStarted(stream, new AbortController().signal);
@@ -1475,6 +1537,7 @@ export class TestTierController extends EventEmitter implements Controller {
 
   public endRecording(end: Omit<CameraRecordingEnd, "sensorUUID" | "tierIds">): void {
 
+    this.#recordings.get(end.streamId)?.listening?.[Symbol.dispose]();
     this.#recordings.delete(end.streamId);
     this.emit("recording-ended", { ...end, sensorUUID: this.#sensorUUID, tierIds: this.#tierIds } satisfies CameraRecordingEnd);
   }
@@ -1536,8 +1599,10 @@ export class TestTierController extends EventEmitter implements Controller {
   /* Start a recording on the camera's sensor, as a hub's open starts one, naming the tiers the camera records. The recording options' shouldRecord, where they carry
    * one, is asked first with what the recording-started event would carry, and its answer is read as HAP-NodeJS's CameraBufferRecordingOptions documents it: false,
    * or a signal that has aborted already, declines the recording with nothing raised, and a signal that has not records the recording until it aborts, which ends
-   * that recording and no other with the outcome aborted in the microtask after the abort, and with no segment, since the stand-in serves none. The plugin's own
-   * recording switch decides whether a row's recording starts and how long it runs, as it decides a hub's.
+   * that recording and no other with the outcome aborted in the microtask after the abort, and with no segment, since the stand-in serves none. The listener the
+   * signal holds for a recording is removed as the recording ends, however it ends, as HAP-NodeJS disposes its own, which leaves a signal that never aborts holding
+   * no listener of a recording that has ended. The plugin's own recording switch decides whether a row's recording starts and how long it runs, as it decides a
+   * hub's.
    */
   public startRecording(start: Omit<CameraRecordingStart, "sensorUUID" | "tierIds">): void {
 
@@ -1552,19 +1617,19 @@ export class TestTierController extends EventEmitter implements Controller {
 
     // Each recording is held as an entry of its own, which the signal's end checks for: the end reaches the recording the signal answered and none that took its
     // stream later.
-    const entry = { ...start };
+    const entry: StandInRecordingEntry = { start: { ...start } };
 
     this.#recordings.set(start.streamId, entry);
 
     if(answer instanceof AbortSignal) {
 
-      answer.addEventListener("abort", () => queueMicrotask(() => {
+      entry.listening = onAbort(answer, () => queueMicrotask(() => {
 
         if(this.#recordings.get(start.streamId) === entry) {
 
           this.endRecording({ ...start, outcome: "aborted", segments: 0 });
         }
-      }), { once: true });
+      }));
     }
 
     this.emit("recording-started", event);
@@ -1659,9 +1724,9 @@ export class TestTierController extends EventEmitter implements Controller {
    */
   #leaveService(): void {
 
-    for(const recording of [...this.#recordings.values()]) {
+    for(const { start } of [...this.#recordings.values()]) {
 
-      this.endRecording({ ...recording, outcome: "cancelled", segments: 0 });
+      this.endRecording({ ...start, outcome: "cancelled", segments: 0 });
     }
 
     for(const view of [...this.#liveViews.values()]) {
