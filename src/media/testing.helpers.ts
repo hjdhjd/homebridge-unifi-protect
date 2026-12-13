@@ -133,6 +133,15 @@ export class TestCameraHost implements ProtectCameraHost {
     twoWayAudioDirect: false
   };
 
+  // The controller behind the signal each recording on the multi-tier camera stack is answered with, live by default, which a row aborts to stand for the camera's
+  // HKSV recording switch turning off and replaces to stand for it turning on again.
+  public hksvRecording = new AbortController();
+
+  public get hksvRecordingSignal(): AbortSignal {
+
+    return this.hksvRecording.signal;
+  }
+
   // Whether this camera can back HomeKit Secure Video. Settable so a recording-behavior test can flip it; defaults false.
   public isHksvCapable = false;
 

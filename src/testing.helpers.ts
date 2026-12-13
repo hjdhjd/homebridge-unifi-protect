@@ -1534,20 +1534,39 @@ export class TestTierController extends EventEmitter implements Controller {
   }
 
   /* Start a recording on the camera's sensor, as a hub's open starts one, naming the tiers the camera records. The recording options' shouldRecord, where they carry
-   * one, is asked first with what the recording-started event would carry, and an answer of false declines the recording with nothing raised, as HAP-NodeJS's
-   * CameraBufferRecordingOptions documents. The plugin's own recording switch decides whether a row's recording starts, as it decides whether a hub's does.
+   * one, is asked first with what the recording-started event would carry, and its answer is read as HAP-NodeJS's CameraBufferRecordingOptions documents it: false,
+   * or a signal that has aborted already, declines the recording with nothing raised, and a signal that has not records the recording until it aborts, which ends
+   * that recording and no other with the outcome aborted in the microtask after the abort, and with no segment, since the stand-in serves none. The plugin's own
+   * recording switch decides whether a row's recording starts and how long it runs, as it decides a hub's.
    */
   public startRecording(start: Omit<CameraRecordingStart, "sensorUUID" | "tierIds">): void {
 
     const event = { ...start, sensorUUID: this.#sensorUUID, tierIds: this.#tierIds } satisfies CameraRecordingStart;
     const { recording } = this.#capabilities;
+    const answer = (recording === false) ? undefined : recording?.shouldRecord?.(event);
 
-    if((recording !== false) && (recording?.shouldRecord?.(event) === false)) {
+    if((answer === false) || ((answer instanceof AbortSignal) && answer.aborted)) {
 
       return;
     }
 
-    this.#recordings.set(start.streamId, start);
+    // Each recording is held as an entry of its own, which the signal's end checks for: the end reaches the recording the signal answered and none that took its
+    // stream later.
+    const entry = { ...start };
+
+    this.#recordings.set(start.streamId, entry);
+
+    if(answer instanceof AbortSignal) {
+
+      answer.addEventListener("abort", () => queueMicrotask(() => {
+
+        if(this.#recordings.get(start.streamId) === entry) {
+
+          this.endRecording({ ...start, outcome: "aborted", segments: 0 });
+        }
+      }), { once: true });
+    }
+
     this.emit("recording-started", event);
   }
 

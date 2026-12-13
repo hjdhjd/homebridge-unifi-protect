@@ -286,11 +286,18 @@ describe("the tier delegate's construction", () => {
     assert.ok(shouldRecord, "the recording options carry the plugin's recording switch");
     const start = { sensorUUID: "sensor", streamId: 1, tierIds: [ 0, 1, 2 ] as const };
 
-    assert.equal(shouldRecord(start), true, "a camera records while its recording switch is on");
+    const answer = shouldRecord(start);
 
-    host.accessory.context.hksvRecordingDisabled = true;
+    assert.ok((answer instanceof AbortSignal) && !answer.aborted, "a camera answers each recording with a live signal while its recording switch is on");
+    assert.equal(answer, host.hksvRecordingSignal, "the signal the camera holds for its recording switch");
 
-    assert.equal(shouldRecord(start), false, "and not while it is off");
+    host.hksvRecording.abort();
+
+    assert.equal(answer.aborted, true, "which the switch turning off aborts");
+
+    host.hksvRecording = new AbortController();
+
+    assert.equal(shouldRecord(start), host.hksvRecordingSignal, "and a recording after the switch turns on again is answered with the fresh signal, read at its open");
     assert.deepEqual(control.sourceStates, ["available"], "the source is stated as the delegate is built");
     assert.equal(delegate.builtFor.hksvCapable && delegate.builtFor.isDoorbell && delegate.builtFor.twoWayAudio, true, "every term reads as built");
     assert.equal(cameraControllerOptions(delegate.controller).delegate, undefined, "and the controller carries no streaming delegate of the single-tier camera stack");
@@ -2248,7 +2255,7 @@ describe("the tier delegate's recordings", () => {
     const declined = buildDelegate();
 
     declined.host.hints.hksvRecordingIndicator = true;
-    declined.host.accessory.context.hksvRecordingDisabled = true;
+    declined.host.hksvRecording.abort();
     declined.control.startRecording({ streamId: 15 });
 
     assert.equal(declined.delegate.isRecordingTransmitting, false, "a declined recording is not in flight");
@@ -2261,6 +2268,50 @@ describe("the tier delegate's recordings", () => {
 
     assert.equal(allowed.delegate.isRecordingTransmitting, true, "a recording the switch allows is in flight");
     assert.deepEqual(allowed.host.setStatusLedCalls, [true], "and lights the status light");
+  });
+
+  /* The camera's recording switch turning off aborts the signal each recording was answered with, which ends the recording in flight with the outcome aborted in the
+   * microtask after the abort, darkens the status light it lit and writes no line, since the switch's own line tells it, and declines every later recording until the
+   * switch turns on again, which answers the next one with a fresh signal.
+   */
+  test("the recording switch turning off ends the recording in flight with no line and declines later ones, and turning on again records the next one", async () => {
+
+    const target = buildDelegate();
+    const outcomes: CameraRecordingEnd["outcome"][] = [];
+
+    target.host.hints.hksvRecordingIndicator = true;
+    target.control.on("recording-ended", (end: CameraRecordingEnd) => outcomes.push(end.outcome));
+    target.control.startRecording({ streamId: 40 });
+    target.host.statusLed = true;
+
+    assert.equal(target.delegate.isRecordingTransmitting, true, "the vacuity guard: the recording is in flight");
+
+    const mark = target.logEntries.length;
+
+    target.host.hksvRecording.abort();
+
+    assert.equal(target.delegate.isRecordingTransmitting, true, "nothing ends inside the abort");
+
+    await settle();
+
+    assert.deepEqual(outcomes, ["aborted"], "the recording ends with the outcome aborted");
+    assert.equal(target.delegate.isRecordingTransmitting, false, "and nothing is in flight");
+    assert.deepEqual(target.host.setStatusLedCalls, [ true, false ], "the status light the recording lit darkens");
+    assert.deepEqual(target.logEntries.slice(mark).filter(({ level }) => level !== "debug").map((entry) => formatLogEntry(entry)), [],
+      "and the end writes no line");
+
+    target.control.startRecording({ streamId: 41 });
+
+    assert.equal(target.delegate.isRecordingTransmitting, false, "a later recording is declined while the switch is off");
+
+    target.host.hksvRecording = new AbortController();
+    target.control.startRecording({ streamId: 42 });
+
+    assert.equal(target.delegate.isRecordingTransmitting, true, "and the switch turning on again records the next one");
+
+    await settle();
+
+    assert.deepEqual([ outcomes, target.delegate.isRecordingTransmitting ], [ ["aborted"], true ], "which the aborted signal leaves running");
   });
 });
 
@@ -2296,11 +2347,7 @@ describe("the tier delegate recording on demand", () => {
 
       const start = { sensorUUID: "sensor", streamId: 1, tierIds: [ 0, 1, 2 ] as const };
 
-      assert.equal(shouldRecord(start), true, "a camera records while its recording switch is on");
-
-      host.accessory.context.hksvRecordingDisabled = true;
-
-      assert.equal(shouldRecord(start), false, "and not while it is off");
+      assert.equal(shouldRecord(start), host.hksvRecordingSignal, "a camera answers each recording with the signal it holds for its recording switch");
     });
 
   /* The delegate reads every tier's supply and the served tier from the description it builds the controller with, which the timeshift list decides: each

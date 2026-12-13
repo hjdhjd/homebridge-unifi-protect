@@ -278,12 +278,13 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
 
       /* A camera records every tier its sensor states the use 'both' or 'record' for: each tier marked to record on demand has its stream started at a hub's recording
        * open, and every other is buffered, each recording reaching back the prebuffer HAP-NodeJS defaults to, which the camera states wherever it buffers any recorded
-       * tier. HomeKit's recording switch for the camera decides whether one is recorded at all. A sensor that holds no tier is refused by HAP-NodeJS before it reads
-       * the recording option.
+       * tier. The camera's HKSV recording switch decides whether one is recorded at all: each recording is answered with the signal the camera holds for that switch,
+       * read at each open, which declines a recording while the switch is off and ends the one in flight as it turns off. A sensor that holds no tier is refused by
+       * HAP-NodeJS before it reads the recording option.
        */
       const buffers = recordedTiers.some(({ recordOnDemand }) => recordOnDemand !== true);
       const recording: CameraBufferRecordingOptions = { ...(buffers ? { prebuffer: PROTECT_HKSV_PREBUFFER } : {}), sensorUUID: sensor.uuid,
-        shouldRecord: (): boolean => !protectCamera.accessory.context.hksvRecordingDisabled };
+        shouldRecord: (): AbortSignal => protectCamera.hksvRecordingSignal };
 
       this.#lesserRecordedTiers = new Set(recordedTiers.map(({ id }) => id).filter((id) => id !== servedTierId));
       this.#profiles = new Map(derived.profiles.map((profile) => [ profile.channel.id, profile ]));
@@ -774,14 +775,14 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
   }
 
   /* A recording ended: the status light darkens as the last recording in flight ends. A recording HomeKit finished with is told by the recorder's own event, which states
-   * its length and arrives just ahead of this one, and writes no line here, nor does one ended with the outcome aborted, which only a signal the plugin answers a
-   * recording with ends, nor one a hub closed with the reason TIMEOUT, which the timed-out problem the stack raises beside this event tells on a later microtask, closing
-   * its line on the telemetry this end keeps. One that ended any other way is told at its outcome's level, HomeKit no longer allowing the camera to record at info, the
-   * camera going silent at warn and footage the stack could not finish at error, while the source reads available and the controller is running, since a recording an
-   * outage or a shutdown ended is the outage's to tell. A recording the stack cancelled while HomeKit's switches still allow the camera to record is told nowhere either:
-   * the Home app did not stop it, the camera left service, as it does when Homebridge disconnects its accessories ahead of telling a plugin of its shutdown, and the line
-   * that names the Home app would blame the wrong cause. An outcome a later HAP-NodeJS adds is told at error, with the reason the single-tier camera stack gives for an
-   * end it does not recognize.
+   * its length and arrives just ahead of this one, and writes no line here, nor does one ended with the outcome aborted, which the camera's HKSV recording switch ends as
+   * it turns off and whose own line tells it, nor one a hub closed with the reason TIMEOUT, which the timed-out problem the stack raises beside this event tells on a
+   * later microtask, closing its line on the telemetry this end keeps. One that ended any other way is told at its outcome's level, HomeKit no longer allowing the camera
+   * to record at info, the camera going silent at warn and footage the stack could not finish at error, while the source reads available and the controller is running,
+   * since a recording an outage or a shutdown ended is the outage's to tell. A recording the stack cancelled while HomeKit's switches still allow the camera to record is
+   * told nowhere either: the Home app did not stop it, the camera left service, as it does when Homebridge disconnects its accessories ahead of telling a plugin of its
+   * shutdown, and the line that names the Home app would blame the wrong cause. An outcome a later HAP-NodeJS adds is told at error, with the reason the single-tier
+   * camera stack gives for an end it does not recognize.
    */
   #recordingEnded(end: CameraRecordingEnd): void {
 

@@ -17,6 +17,7 @@ import type { Camera, ProtectCameraChannelConfig } from "unifi-protect";
 import { Characteristic, REAL_TIER_STACK_SKIP, Service, TestStateStore, makeProtectState, makeReleasedHost, makeTestAccessory,
   makeTierHost } from "../../testing.helpers.ts";
 import { FfmpegCodecs, HAPStatus, parseFfmpegVersionParts } from "homebridge-plugin-utils";
+import { ProtectReservedNames, packageCameraId } from "../../types.ts";
 import { ProtectStreamingDelegate, streamingDelegateFactory } from "../../media/stream.ts";
 import { TestCameraProjection, makeCameraConfig } from "../testing.helpers.ts";
 import { TestLivestreamProcessFactory, formatLogEntry, hapStatus, logCount, settle, triggerSet } from "homebridge-plugin-utils/testing";
@@ -40,7 +41,6 @@ import type { TestProtectNvr } from "../../nvr/testing.helpers.ts";
 import assert from "node:assert/strict";
 import { configured } from "../device-base.ts";
 import { makeChannel } from "../../camera.fixtures.ts";
-import { packageCameraId } from "../../types.ts";
 
 // Invented channels, each with RTSP off, where a configuration that streams over RTSP on the single-tier camera stack must write the enable.
 const CHANNELS: ProtectCameraChannelConfig[] = [
@@ -937,6 +937,54 @@ describe("a camera on a host carrying the stack", () => {
     assert.equal(control.removed, true, "the vacuity guard: the removal reached the stack's controller");
     assert.equal(logCount(logEntries, "info", "HKSV: HomeKit turned off event recording for this camera."), 1, "the disabled line is written once");
     assert.equal(logEntries.filter(({ level }) => level === "error").length, 0, "and nothing at error");
+  });
+
+  /* The HKSV recording switch answers each recording on the stack through the signal the camera holds for it: turning the switch off ends the recording in flight
+   * with the outcome aborted, which the switch's own line tells, and declines every later one, turning it on again records the next one, and a switch persisted off
+   * declines recordings from the camera's start, its signal aborted before the delegate is built.
+   */
+  test("the HKSV recording switch turning off ends the recording in flight and declines later ones, turning it on records again, and a switch persisted off " +
+    "declines from the start", async () => {
+
+    const { camera, logEntries } = await buildCamera({ codec: "h265", production: true, stack: "stand-in", userOptions: ["Enable.Video.HKSV.Recording.Switch"] });
+    const control = tierController(camera);
+    const { stream } = camera;
+    const recordingSwitch = camera.accessory.getServiceById(Service.Switch, ProtectReservedNames.SWITCH_HKSV_RECORDING);
+    const outcomes: string[] = [];
+
+    assert.ok(stream && recordingSwitch, "the vacuity guard: the camera holds its delegate and stands its HKSV recording switch");
+
+    control.on("recording-ended", (end: { outcome: string }) => outcomes.push(end.outcome));
+    control.startRecording({ streamId: 1 });
+
+    assert.equal(stream.isRecordingTransmitting, true, "a recording starts while the switch is on");
+
+    await triggerSet(recordingSwitch.getCharacteristic(Characteristic.On), false);
+    await settle();
+
+    assert.deepEqual(outcomes, ["aborted"], "turning the switch off ends the recording in flight with the outcome aborted");
+    assert.equal(stream.isRecordingTransmitting, false, "which leaves nothing in flight");
+    assert.equal(logCount(logEntries, "info", "HKSV event recording disabled."), 1, "and the switch's own line tells it");
+
+    control.startRecording({ streamId: 2 });
+
+    assert.equal(stream.isRecordingTransmitting, false, "a later recording is declined while the switch is off");
+
+    await triggerSet(recordingSwitch.getCharacteristic(Characteristic.On), true);
+    control.startRecording({ streamId: 3 });
+    await settle();
+
+    assert.equal(stream.isRecordingTransmitting, true, "and turning the switch on again records the next one");
+    assert.deepEqual(outcomes, ["aborted"], "which the signal the switch aborted earlier leaves running");
+
+    const persisted = await buildCamera({ codec: "h265", production: true, seed: ({ accessory }) => void (accessory.context.hksvRecordingDisabled = true),
+      stack: "stand-in", userOptions: ["Enable.Video.HKSV.Recording.Switch"] });
+
+    assert.equal(persisted.camera.hksvRecordingSignal.aborted, true, "a switch persisted off holds the camera's signal aborted from its start");
+
+    tierController(persisted.camera).startRecording({ streamId: 4 });
+
+    assert.equal(persisted.camera.stream?.isRecordingTransmitting, false, "and its first recording is declined");
   });
 });
 

@@ -162,6 +162,10 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
   // The composed ambient light capability, built the first time this camera reconciles and held for the rest of its life, which the accessor's single assignment is what
   // holds. Nullable until then, and again once the camera is torn down.
   #ambientLight: Nullable<AmbientLightCapability> = null;
+  // The controller behind the signal a recording on HAP-NodeJS's multi-tier camera stack is answered with, held beside the HKSV recording switch's persisted state:
+  // aborted while the switch reads off, which ends the recording in flight and declines every later one, and a fresh one takes its place as the switch reads on again,
+  // since an aborted signal declines every recording it answers. The camera aligns it with the switch wherever the switch's state is set.
+  #hksvRecording = new AbortController();
   // The composed streaming capability, acquired when this camera is configured and held for the rest of its life. Nullable, which is what makes the NVR-walk reads total:
   // a camera whose capability was never acquired - and one already torn down - optional-chains to a no-op.
   #streaming: Nullable<StreamingCapability> = null;
@@ -1991,8 +1995,9 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
 
     if(!service) {
 
-      // Remove our stateful context since it's unneeded.
+      // Remove our stateful context since it's unneeded, which leaves recording allowed.
       delete this.accessory.context.hksvRecordingDisabled;
+      this.#alignHksvRecording();
 
       return false;
     }
@@ -2008,12 +2013,37 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
       }
 
       this.platform.persistence.persist(this.accessory, { hksvRecordingDisabled: !value });
+      this.#alignHksvRecording();
     }));
 
-    // Initialize the switch.
+    // Initialize the switch, and the recording signal with it, which a switch persisted off starts aborted.
     service.updateCharacteristic(this.hap.Characteristic.On, !(this.accessory.context.hksvRecordingDisabled ?? false));
+    this.#alignHksvRecording();
 
     return true;
+  }
+
+  /* Align the recording signal with the HKSV recording switch's persisted state: abort it as the switch reads off, which ends a recording in flight on the multi-tier
+   * camera stack at once and declines every later one, and replace an aborted one as the switch reads on, which records the next one again. A state that already
+   * matches moves nothing, which answers each recording the switch allows with the one live signal until the switch turns off.
+   */
+  #alignHksvRecording(): void {
+
+    const disabled = this.accessory.context.hksvRecordingDisabled === true;
+
+    if(disabled === this.#hksvRecording.signal.aborted) {
+
+      return;
+    }
+
+    if(disabled) {
+
+      this.#hksvRecording.abort();
+
+      return;
+    }
+
+    this.#hksvRecording = new AbortController();
   }
 
   // Configure a dimmer to turn the camera's night vision on or off and adjust its sensitivity for HomeKit. The single chokepoint reconcileCapabilities routes the dimmer
@@ -2507,6 +2537,13 @@ export class ProtectCamera extends ProtectDevice<Camera> implements ProtectCamer
   public get videoCodec(): Nullable<string> {
 
     return this.fromRecord((config) => config.videoCodec, null);
+  }
+
+  // The signal each recording on HAP-NodeJS's multi-tier camera stack is answered with, read at each recording a hub opens, which the HKSV recording switch aborts
+  // while it reads off. A camera without the switch, the package camera among them, never aborts it.
+  public get hksvRecordingSignal(): AbortSignal {
+
+    return this.#hksvRecording.signal;
   }
 
   // Whether this camera stands on HAP-NodeJS's multi-tier camera stack, the decision its first derivation that yielded profiles holds.
