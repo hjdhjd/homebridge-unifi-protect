@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## 8.5.2 (2026-12-12)
+  * **Note: once native streaming comes out of beta, it will become the default for HBUP, and I'll be moving to deprecate support for the legacy camera streaming and HKSV implementation...which means that in the near future, HBUP will no longer support HomeKit clients running anything earlier than iOS 27.**
+  * **Note: native streaming now requires Homebridge 2.6.0-beta.20 or later.**
+  * Behavior change: cameras that stream natively now let you choose, for each channel, whether HomeKit views it, records it, and timeshifts it, with everything on by default. You'll find these in the *View*, *Record*, and *Timeshift* columns of the *Video & Streaming* section in the HBUP webUI's Settings tab. Any channels you'd limited before are reset to these defaults. Timeshifting costs your Protect controller very little...the real cost is network traffic from your controller to Homebridge. On Wi-Fi or a slower link, you may want to timeshift fewer channels.
+  * Improvement: on cameras that stream natively, turning off a camera's HKSV recording switch now also ends a recording that's already in progress, keeping what it recorded up to that point.
+  * Improvement: when the only thing keeping a camera from native streaming is that it isn't using HEVC, the log now tells you how to switch it over...turn on Super Encoding in that camera's Recording Settings in Protect, or set it to Auto if the camera also offers AV1, then restart Homebridge. If you switch a camera to HEVC while HBUP is running, the log tells you a restart will move it to native streaming.
+  * Fix: on cameras that stream natively, the status light the Home app shows now matches the camera. If you've disabled the status light in the *Device-wide* section of the HBUP webUI's Settings tab, changing it in the Home app has no effect and it returns to the camera's actual state.
+  * Fix: a doorbell's HKSV recording switch now covers its package camera too...turn it off and the package camera stops recording as well.
+  * Fix: HKSV recording and doorbell mute switches no longer lose their settings when Protect is slow to report a camera's details after Homebridge restarts.
+  * Fix: self-healing no longer tries to restart third-party cameras...Protect can't restart them and refuses the request.
+  * Fix: third-party cameras with audio turned on now stream natively. Protect times a third-party camera's video and audio differently than it does for UniFi cameras, and HBUP wasn't reading that timing correctly...their native livestreams never started. HBUP also now follows the audio setting you choose for a third-party camera in Protect.
+  * Fix: live views and HomeKit Secure Video recordings that HBUP transcodes no longer drop frames or stutter when a camera's frames arrive unevenly.
+  * Housekeeping.
+
 ## 8.5.1 (2026-12-04)
   * **Note: native streaming now requires Homebridge 2.6.0-beta.6 or later.**
   * Behavior change: cameras that stream natively now stream on demand by default. Apple's modern camera support in iOS 27 records at several quality levels at once, which gives you a better viewing experience, particularly on cellular, and HBUP now records every channel you make available in `Video.Stream.Available`. Keeping all of those streams running all the time would triple the load on your Protect controller, especially with several cameras...instead, HBUP starts a camera's channels only when HomeKit records an event or you open a live view, and it responds very quickly when it does. If you really want to, `Video.Stream.Timeshift` keeps the channels you choose streaming all the time, for footage from before an event and faster live views. My recommendation is to keep the defaults...try it without timeshifting first and see.
