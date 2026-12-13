@@ -532,11 +532,13 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
     return startTalkback({ controller, host: this.#host });
   }
 
-  /* Start a tier's stream as the stack asks for it: the livestream of the tier's channel, written to the stack segment by segment as it arrives. A camera with sound
-   * asks Protect for Opus, which Protect transcodes from a third-party camera's own sound. The subscription is registered on the stream, which the stack releases where
-   * the demand ends, and the start returns at once while the stack waits on its first keyframe. A livestream that ends in an error fails the tier with its reason, which
-   * the stack asks for again, and a give-up of the recovery policy heals the camera as the standing buffer would. A tier with no channel behind it is said at error here,
-   * since the stack's own telling of the failed stream is written at debug.
+  /* Start a tier's stream as the stack asks for it: the livestream of the tier's channel, written to the stack segment by segment as it arrives. A tier whose stream
+   * the stack marks as carrying sound, each tier a viewer is offered and the served tier, asks Protect for Opus where the camera has sound, which Protect transcodes
+   * from a third-party camera's own sound, and a lesser tier HomeKit records alone asks for no Opus, since the stack reads no sound from its stream and Protect
+   * would transcode sound nothing hears. That tier's stream carries the camera's own audio, if any, which the stack ignores. The subscription is registered on the
+   * stream, which the stack releases where the demand ends, and the start returns at once while the stack waits on its first keyframe. A livestream that ends in an
+   * error fails the tier with its reason, which the stack asks for again, and a give-up of the recovery policy heals the camera as the standing buffer would. A tier
+   * with no channel behind it is said at error here, since the stack's own telling of the failed stream is written at debug.
    */
   public tierDemandStarted(stream: TierStream): void {
 
@@ -552,7 +554,7 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
 
     const demand: TierDemand = { ended: false, refused: false };
     const tierId = stream.tier.id;
-    const subscription = stream.use(this.#host.livestream(profile, { audio: this.#requestedAudio, discardOnDispose: true,
+    const subscription = stream.use(this.#host.livestream(profile, { audio: stream.tier.sound ? this.#requestedAudio : undefined, discardOnDispose: true,
       urgency: (): number => this.#urgency(tierId) }));
 
     this.#demands.set(tierId, demand);
@@ -945,8 +947,8 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
     }
   }
 
-  // Whether the tier streams carry sound: the camera has a microphone and audio is on for it, and a third-party camera has Protect sending its audio as well. Without
-  // it, a tier's stream carries no Opus track, which the stack reads as a tier without sound.
+  // Whether the camera has sound for the tier streams that carry it: the camera has a microphone and audio is on for it, and a third-party camera has Protect sending
+  // its audio as well. Without it, a tier's stream carries no Opus track, which the stack reads as a tier without sound.
   get #hasAudio(): boolean {
 
     const { featureFlags, isThirdPartyCamera, thirdPartyCameraInfo } = this.#host.ufp;
@@ -954,8 +956,8 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
     return featureFlags.hasMic && this.#host.hasFeature("Audio") && (!isThirdPartyCamera || (thirdPartyCameraInfo.enableRtspAudio !== false));
   }
 
-  // The audio codec a tier's livestream asks Protect for, which a snapshot's livestream asks alike, sharing the tier's pooled session: Opus wherever the camera has
-  // sound, which Protect transcodes from a third-party camera's own sound.
+  // The audio codec the livestream of a tier whose stream carries sound asks Protect for, which a snapshot's livestream asks alike, sharing a viewed tier's pooled
+  // session, every viewed tier carrying sound: Opus wherever the camera has sound, which Protect transcodes from a third-party camera's own sound.
   get #requestedAudio(): LivestreamAudioCodec | undefined {
 
     return this.#hasAudio ? "opus" : undefined;

@@ -710,6 +710,25 @@ describe("the tier delegate's demands", () => {
     assert.equal(expectAt(silent.host.livestreamCalls, 0).opts?.audio, undefined, "and so does a camera without a microphone");
   });
 
+  /* The stack reads a tier's sound only where it marks the tier's stream as carrying it: each tier a viewer is offered and the served tier. With Medium alone viewed
+   * and every channel kept running, High is recorded alone and served, being the best buffered tier, Medium is viewed and recorded, and Low is recorded alone as a
+   * lesser tier, whose sound the stack ignores.
+   */
+  test("a demand asks for Opus on each tier whose stream carries sound, the served tier and each viewed tier, and for no audio on a lesser tier recorded alone", () => {
+
+    const target = buildDelegate({ selection: makeTierSelection({ timeshift: [ "HIGH", "MEDIUM", "LOW" ], view: ["MEDIUM"] }) });
+
+    assert.deepEqual(sensorUses(target.control).map(({ id, use }) => [ id, use ]), [ [ 0, "record" ], [ 1, "both" ], [ 2, "record" ] ],
+      "the vacuity guard: High and Low are recorded alone, and Medium is viewed and recorded");
+
+    const streams = [ 0, 1, 2 ].map((tierId) => demandWithFeed(target, tierId).stream);
+
+    assert.deepEqual(streams.map(({ tier }) => tier.sound), [ true, true, false ], "the stack marks High, served, and Medium, viewed, as carrying sound, and not Low");
+    assert.deepEqual(target.host.livestreamCalls.map(({ channelProfile, opts }) => [ channelProfile.channel.name, opts?.audio ]),
+      [ [ "High", "opus" ], [ "Medium", "opus" ], [ "Low", undefined ] ], "High and Medium ask Protect for Opus, and Low asks for no audio");
+    assert.equal(target.delegate.snapshotLivestream()?.options.audio, "opus", "and the snapshot's livestream, on Medium, asks for Opus as Medium's stream does");
+  });
+
   test("a released demand disposes its livestream and writes nothing after its end", async () => {
 
     const target = buildDelegate();
