@@ -6,7 +6,7 @@ import type { Camera, ProtectState } from "unifi-protect";
 import type { CharacteristicValue, Service } from "homebridge";
 import { PACKAGE_CAMERA_NAME_SUFFIX, ProtectReservedNames, packageCameraId } from "../../types.ts";
 import type { ProtectAccessory, ProtectPersistedContextState } from "../../types.ts";
-import { buildAdvertisedProfiles, buildChannelProfile, formatResolution, formatSizeRates, isPackageChannel } from "../../media/resolution.ts";
+import { buildAdvertisedProfiles, buildChannelProfile, formatResolution, isPackageChannel } from "../../media/resolution.ts";
 import { presenceChanged, retry } from "homebridge-plugin-utils";
 import type { AdvertisedStreams } from "./camera.ts";
 import type { ChannelProfile } from "../../media/resolution.ts";
@@ -232,7 +232,7 @@ export class ProtectCameraPackage extends ProtectCamera {
     this.holdStackDecision(this.derivesTierStack);
 
     return { audioFormat: null, probe: null, profiles: [profile],
-      resolutions: buildAdvertisedProfiles([profile], { fixedFps: 15 }).map((entry) => entry.resolution) };
+      resolutions: buildAdvertisedProfiles([profile], { frameRate: 15 }).map((entry) => entry.resolution) };
   }
 
   // The package camera's establishment narration, overriding the parent's: its debug mapping lines have a shape of their own, because the package advertises a
@@ -259,9 +259,9 @@ export class ProtectCameraPackage extends ProtectCamera {
     // Inform users about our RTSP entry mapping, if we're debugging.
     if(this.hasFeature("Debug.Video.Startup")) {
 
-      for(const label of formatSizeRates(derived.resolutions)) {
+      for(const resolution of derived.resolutions) {
 
-        this.log.info("Mapping resolution: %s.", label + " => " + formatResolution(nativeTop));
+        this.log.info("Mapping resolution: %s.", formatResolution(resolution) + " => " + formatResolution(nativeTop));
       }
     }
   }

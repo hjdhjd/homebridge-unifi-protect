@@ -5,8 +5,8 @@
  *
  * The corpus checks in the typed channel sets of real shipping Protect models, landscape and portrait, with a doorbell's package channel, beside a
  * deep-low-resolution witness whose native top is 640x480. For each it checks in the advertised list the production buildAdvertisedProfiles must produce, written
- * once per size as a {channelId, lens, name, size, url} row that atEveryRate expands, from a rate list of its own, into the stable {channelId, lens, name,
- * resolution, url} entry the list holds at each frame rate, and the package camera's list beside them. Every row is traced by hand from its channel set under the
+ * once per size as a {channelId, lens, name, size, url} row that atAdvertisedRate completes, from a rate of its own, into the stable {channelId, lens, name,
+ * resolution, url} entry the list holds, and the package camera's list beside them. Every row is traced by hand from its channel set under the
  * advertised-list rules in resolution.ts, and the golden-master test asserts the production output still equals the expanded list.
  *
  * When a later change intentionally alters that behavior, the diff lands HERE as a reviewed change to a checked-in value - the
@@ -32,8 +32,8 @@ export interface EntryProjection {
   url: string;
 }
 
-// One row of a golden-master list as the fixtures write it: an entry's projection with the size it advertises in place of its resolution tuple, which atEveryRate
-// completes with each frame rate.
+// One row of a golden-master list as the fixtures write it: an entry's projection with the size it advertises in place of its resolution tuple, which
+// atAdvertisedRate completes with the advertised frame rate.
 interface SizeProjection extends Omit<EntryProjection, "resolution"> {
 
   size: [ number, number ];
@@ -179,14 +179,14 @@ function fixtureUrl(id: number): string {
   return "rtsps://" + FIXTURE_HOST + ":" + FIXTURE_RTSPS_PORT.toString() + "/alias" + id.toString() + "?enableSrtp";
 }
 
-// The frame rates the advertised list offers every size at, high to low. They are written out here rather than read from resolution.ts, so a rate the builder drops,
-// adds or reorders reddens every golden master.
-const FIXTURE_FRAME_RATES = [ 30, 24, 15 ];
+// The frame rate the advertised list offers every size at. It is written out here rather than read from resolution.ts, so a rate the builder changes reddens every
+// golden master.
+const FIXTURE_FRAME_RATE = 30;
 
-// Expand rows written once per size into the entries the advertised list holds: each row at every frame rate in turn.
-function atEveryRate(rows: SizeProjection[]): EntryProjection[] {
+// Complete rows written once per size into the entries the advertised list holds, each at the advertised frame rate.
+function atAdvertisedRate(rows: SizeProjection[]): EntryProjection[] {
 
-  return rows.flatMap(({ size, ...row }) => FIXTURE_FRAME_RATES.map((fps): EntryProjection => ({ ...row, resolution: [ size[0], size[1], fps ] })));
+  return rows.map(({ size, ...row }): EntryProjection => ({ ...row, resolution: [ size[0], size[1], FIXTURE_FRAME_RATE ] }));
 }
 
 // The parent-camera golden-master fixtures. Each expected list is the production advertised list (preference-free - the streaming-quality preference is a request-time
@@ -201,7 +201,7 @@ export const CAMERA_FIXTURES: CameraFixture[] = [
     // The UA G2 PRO's channels: a portrait 3:4 camera with a 30fps High and Medium and a 15fps Low. Its 3:4 rows within its native area join the 4:3 sizes HomeKit
     // requires, those of its transposed ratio. 1280x960 maps to Medium, whose 960x1280 holds the same area, and 1024x768 and every smaller size to the 15fps Low, the
     // highest channel at or under them, the sizes below Low reaching it as the lowest channel.
-    expected: atEveryRate([
+    expected: atAdvertisedRate([
 
       { channelId: 0, lens: undefined, name: "1200x1600@30fps (High)", size: [ 1200, 1600 ], url: fixtureUrl(0) },
       { channelId: 1, lens: undefined, name: "960x1280@30fps (Medium)", size: [ 1280, 960 ], url: fixtureUrl(1) },
@@ -223,7 +223,7 @@ export const CAMERA_FIXTURES: CameraFixture[] = [
 
     // AI Pro is a 16:9 4K camera with a 1280x720 middle and a 640x360 low. Its 16:9 rows within its native area, 2560x1440 among them, join the 16:9 sizes HomeKit
     // requires: 2560x1440 down to 1280x720 map to Medium, and every smaller size maps to Low.
-    expected: atEveryRate([
+    expected: atAdvertisedRate([
 
       { channelId: 0, lens: undefined, name: "3840x2160@30fps (High)", size: [ 3840, 2160 ], url: fixtureUrl(0) },
       { channelId: 1, lens: undefined, name: "1280x720@30fps (Medium)", size: [ 2560, 1440 ], url: fixtureUrl(1) },
@@ -238,7 +238,7 @@ export const CAMERA_FIXTURES: CameraFixture[] = [
   {
 
     channels: G5_FLEX_CHANNELS,
-    expected: atEveryRate([
+    expected: atAdvertisedRate([
 
       { channelId: 0, lens: undefined, name: "2688x1512@30fps (High)", size: [ 2688, 1512 ], url: fixtureUrl(0) },
       { channelId: 1, lens: undefined, name: "1280x720@30fps (Medium)", size: [ 2560, 1440 ], url: fixtureUrl(1) },
@@ -253,7 +253,7 @@ export const CAMERA_FIXTURES: CameraFixture[] = [
   {
 
     channels: G5_PTZ_CHANNELS,
-    expected: atEveryRate([
+    expected: atAdvertisedRate([
 
       { channelId: 0, lens: undefined, name: "2688x1512@30fps (High)", size: [ 2688, 1512 ], url: fixtureUrl(0) },
       { channelId: 1, lens: undefined, name: "1280x720@30fps (Medium)", size: [ 2560, 1440 ], url: fixtureUrl(1) },
@@ -268,7 +268,7 @@ export const CAMERA_FIXTURES: CameraFixture[] = [
   {
 
     channels: G6_INSTANT_CHANNELS,
-    expected: atEveryRate([
+    expected: atAdvertisedRate([
 
       { channelId: 0, lens: undefined, name: "3840x2160@30fps (High)", size: [ 3840, 2160 ], url: fixtureUrl(0) },
       { channelId: 1, lens: undefined, name: "1280x720@30fps (Medium)", size: [ 2560, 1440 ], url: fixtureUrl(1) },
@@ -287,7 +287,7 @@ export const CAMERA_FIXTURES: CameraFixture[] = [
     // G6 Pro Entry is a portrait 3:4 doorbell at the controller's 3024x4032 top, whose channels run at a native 20fps. Every 3:4 row sits within its native area and
     // joins the 4:3 sizes HomeKit requires, those of its transposed ratio: 2400x3200 and 1536x2048 map to Medium, and every smaller size, 1200x1600 included, maps to
     // Low, since Medium's 1440x1920 holds more pixels. Its Package Camera channel is filtered out of this parent list.
-    expected: atEveryRate([
+    expected: atAdvertisedRate([
 
       { channelId: 0, lens: undefined, name: "3024x4032@20fps (High)", size: [ 3024, 4032 ], url: fixtureUrl(0) },
       { channelId: 1, lens: undefined, name: "1440x1920@20fps (Medium)", size: [ 2400, 3200 ], url: fixtureUrl(1) },
@@ -314,7 +314,7 @@ export const CAMERA_FIXTURES: CameraFixture[] = [
     // The Doorbell Lite is a portrait 3:4 doorbell whose channels run at 24fps. 2400x3200 holds more pixels than its native top and stays out; the 3:4 rows within its
     // native area join the 4:3 sizes HomeKit requires, those of its transposed ratio. Every size from 1536x2048 down to 768x1024 maps to Medium, and every size from
     // 640x480 down maps to Low.
-    expected: atEveryRate([
+    expected: atAdvertisedRate([
 
       { channelId: 0, lens: undefined, name: "1920x2560@24fps (High)", size: [ 1920, 2560 ], url: fixtureUrl(0) },
       { channelId: 1, lens: undefined, name: "672x896@24fps (Medium)", size: [ 1536, 2048 ], url: fixtureUrl(1) },
@@ -340,7 +340,7 @@ export const CAMERA_FIXTURES: CameraFixture[] = [
 
     // The deep-low-resolution witness: a 640x480 4:3 native top with the 4:3 sizes HomeKit requires above 640x480 still advertised. Those sizes, 1280x960 and
     // 1024x768, map to High, the highest channel the camera has, and 320x240 falls back to Low as the lowest channel. Every channel runs at 15fps.
-    expected: atEveryRate([
+    expected: atAdvertisedRate([
 
       { channelId: 0, lens: undefined, name: "640x480@15fps (High)", size: [ 1280, 960 ], url: fixtureUrl(0) },
       { channelId: 0, lens: undefined, name: "640x480@15fps (High)", size: [ 1024, 768 ], url: fixtureUrl(0) },

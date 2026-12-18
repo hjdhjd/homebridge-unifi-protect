@@ -12,8 +12,8 @@
  * Every comparison of sizes reads pixel area: which catalog sizes a camera advertises, the channel each size maps to, the sort, the pixel cap, and the selector. A
  * portrait channel and a landscape size of the same area therefore compare as equals, which is what lets a portrait camera serve the landscape sizes HomeKit requires
  * of its transposed ratio from the channel whose pixel count matches them. Width and height are read only by the selector's exact-dimensions match, which a request for
- * a channel's own size takes ahead of any area comparison, by the sort's tie-breaks between sizes of equal area, by the advertised list's set, which is keyed by them,
- * and by the labels that gather a list's frame rates under each size.
+ * a channel's own size takes ahead of any area comparison, by the sort's tie-breaks between sizes of equal area, and by the advertised list's set, which is keyed by
+ * them.
  *
  * The selection model is a discriminated union, SelectRequest: a "name" request takes the named channel (the user's explicit streaming/recording-quality preference),
  * and a "size" request takes a channel for a target resolution under a posture, ChannelBias, that names the need it serves. Bias lower takes the highest channel at
@@ -118,10 +118,12 @@ const REQUIRED_LANDSCAPE_FAMILY: Readonly<Record<AspectFamily, "16:9" | "4:3">> 
   "other": "16:9"
 };
 
-// The frame rates every advertised size is offered at, high to low. HomeKit's recording configuration names 15, 24 and 30 fps and asks a camera to advertise every
-// rate it supports at each size, and the client picks the rate it wants, so a size is offered at each of them whatever its channel's own rate: a transcode and a
-// recording encode at the rate HomeKit selects, while copy mode passes the channel's own rate through.
-const ADVERTISED_FRAME_RATES: readonly number[] = [ 30, 24, 15 ];
+/* The frame rate every advertised size is offered at, whatever its channel's own rate. Apple's devices read a list only as far as its first 255 bytes, the most one TLV
+ * item holds (HAP R15 section 15.1.1), which at the codec parameters every camera advertises is 15 entries. A client picks the rate it streams at for itself, so each
+ * size is offered once, and a size offered at more rates would push the smaller sizes past what a device reads. A transcode and a recording encode at the rate HomeKit
+ * selects, while copy mode passes the channel's own rate through.
+ */
+const ADVERTISED_FRAME_RATE = 30;
 
 // How far a frame's long side over its short side may sit from a standard ratio, as a fraction of that ratio, and still belong to its family. A near-3:4 top such as
 // 3024x4096 sits 1.6 percent off and reads 3:4, a 32:9 panorama such as 7680x2160 reads "other", and the value stays far inside the gap between neighboring ratios, so
@@ -203,9 +205,8 @@ export function requiredSizesFor(family: AspectFamily): readonly StandardSize[] 
 }
 
 // Comparator that sorts entries from high to low: by pixel area, then by width, height and frame rate, so a landscape size sorts ahead of the portrait size of the
-// same area and a size's entries run from its highest rate to its lowest. A size holds one entry for each channel that serves it at each rate, and a built list needs
-// no channel key beside these, because every size maps to the highest channel at or under its own area, or to the lowest channel when none is, so a list sorted by its
-// sizes already runs its channels high to low. Pure - no `this`.
+// same area. A size holds one entry for each channel that serves it, and a built list needs no channel key beside these, because every size maps to the highest channel
+// at or under its own area, or to the lowest channel when none is, so a list sorted by its sizes already runs its channels high to low. Pure - no `this`.
 export function sortByResolutions(a: ChannelProfile, b: ChannelProfile): number {
 
   const [ aWidth, aHeight, aFps ] = a.resolution;
@@ -224,15 +225,6 @@ function formatSize(width: number, height: number): string {
 export function formatResolution(resolution: Resolution): string {
 
   return formatSize(resolution[0], resolution[1]) + "@" + resolution[2].toString() + "fps";
-}
-
-// Format a list of resolutions for display with each size labeled once, its rates joined in the order the list holds them, as in "1920x1080@30/24/15fps". The sizes
-// keep the order in which each first appears.
-export function formatSizeRates(resolutions: readonly Resolution[]): string[] {
-
-  const sizes = Map.groupBy(resolutions, (resolution) => formatSize(resolution[0], resolution[1]));
-
-  return [...sizes].map(([ size, group ]) => size + "@" + group.map((resolution) => resolution[2].toString()).join("/") + "fps");
 }
 
 // Compose a channel's RTSP URL from host, port, and alias. Pure string composition - the host and port are supplied by the caller (the device owns the host chain), and
@@ -422,20 +414,20 @@ export function selectSubstrateChannelFrom(entries: readonly ChannelProfile[], i
  * every native channel's size, each channel with entries of its own so every channel stays reachable by name, channels of equal size included; the catalog rows of the
  * native top's aspect family, whatever source names them, at or under the native top's pixel count; and the landscape sizes HomeKit requires of a camera of that
  * family, above the native top included, as requiredSizesFor reads them. Each size that is not a native one maps to the highest channel at or under its own area, the
- * bias-lower selection, and falls back to the lowest channel when none is. Every size is offered at each rate in ADVERTISED_FRAME_RATES whatever the rate of the
- * channel that serves it, or at the one fixed rate the caller names, so a size holds one entry for each channel that serves it at each rate.
+ * bias-lower selection, and falls back to the lowest channel when none is. Every size is offered once, at ADVERTISED_FRAME_RATE or at the rate the caller names,
+ * whatever the rate of the channel that serves it, so a size holds one entry for each channel that serves it.
  *
  * The list is a set keyed by width and height: a size joins only when no entry holds it, the set is computed once, and the list is sorted once at the end. The build is
  * preference-free: the direct-RTSP quality preference (the Video.Rtsp.Only setting) is a request-time concern the selectChannel wrapper applies when a stream starts,
  * and it must not bias which sizes we advertise, which would also tie the substrate default to the direct-RTSP channel on constrained hosts. The caller's entries and
  * their resolution tuples are never written.
  *
- * @param nativeEntries    - The camera's native channel entries, in any order.
- * @param options.fixedFps - The one frame rate every size is offered at, when given, rather than each rate in ADVERTISED_FRAME_RATES.
+ * @param nativeEntries     - The camera's native channel entries, in any order.
+ * @param options.frameRate - The frame rate every size is offered at, ADVERTISED_FRAME_RATE when not given.
  *
  * @returns The advertised entries, sorted high to low, or an empty list when there is no native entry to build from.
  */
-export function buildAdvertisedProfiles(nativeEntries: readonly ChannelProfile[], { fixedFps }: { fixedFps?: number } = {}): ChannelProfile[] {
+export function buildAdvertisedProfiles(nativeEntries: readonly ChannelProfile[], { frameRate = ADVERTISED_FRAME_RATE }: { frameRate?: number } = {}): ChannelProfile[] {
 
   // The natives sorted high to low into a copy of their own, which the selection below reads as its pre-sorted list.
   const natives = nativeEntries.toSorted(sortByResolutions);
@@ -450,16 +442,12 @@ export function buildAdvertisedProfiles(nativeEntries: readonly ChannelProfile[]
   const [ topWidth, topHeight ] = top.resolution;
   const topArea = pixelArea(topWidth, topHeight);
   const family = classifyAspect(topWidth, topHeight);
-  const frameRates = (fixedFps === undefined) ? ADVERTISED_FRAME_RATES : [fixedFps];
 
-  // The entries advertising a size from a native, one per frame rate: the native's channel, name, URL and lens, each with a resolution tuple of its own.
-  const entriesFor = (native: ChannelProfile, width: number, height: number): ChannelProfile[] => {
+  // The entry advertising a size from a native: the native's channel, name, URL and lens, with a resolution tuple of its own.
+  const entryFor = (native: ChannelProfile, width: number, height: number): ChannelProfile => ({ ...native, resolution: [ width, height, frameRate ] });
 
-    return frameRates.map((fps) => ({ ...native, resolution: [ width, height, fps ] }));
-  };
-
-  // Every native channel, keyed by its size. Natives of equal size share a key and each keeps its own entries.
-  const advertised = Map.groupBy(natives.flatMap((native) => entriesFor(native, native.resolution[0], native.resolution[1])),
+  // Every native channel, keyed by its size. Natives of equal size share a key and each keeps its own entry.
+  const advertised = Map.groupBy(natives.map((native) => entryFor(native, native.resolution[0], native.resolution[1])),
     (entry) => formatSize(entry.resolution[0], entry.resolution[1]));
 
   // The family's catalog rows within the native top's pixel count, then the sizes HomeKit requires of a camera of that family, above the native top included.
@@ -484,7 +472,7 @@ export function buildAdvertisedProfiles(nativeEntries: readonly ChannelProfile[]
       continue;
     }
 
-    advertised.set(key, entriesFor(native, width, height));
+    advertised.set(key, [entryFor(native, width, height)]);
   }
 
   return [...advertised.values()].flat().toSorted(sortByResolutions);
