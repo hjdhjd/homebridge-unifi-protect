@@ -283,7 +283,7 @@ export class ProtectTierDelegate implements MultiTierStreamingDelegate, Streamin
        * that holds no tier is refused by HAP-NodeJS before it reads the recording option.
        */
       const buffers = recordedTiers.some(({ recordOnDemand }) => recordOnDemand !== true);
-      const recording: CameraBufferRecordingOptions = { ...(buffers ? { prebuffer: PROTECT_HKSV_PREBUFFER } : {}), sensorUUID: sensor.uuid,
+      const recording: CameraBufferRecordingOptions = { ...(buffers ? { prebuffer: PROTECT_HKSV_PREBUFFER } : {}),
         shouldRecord: (): AbortSignal => protectCamera.hksvRecordingSignal };
 
       this.#lesserRecordedTiers = new Set(recordedTiers.map(({ id }) => id).filter((id) => id !== servedTierId));

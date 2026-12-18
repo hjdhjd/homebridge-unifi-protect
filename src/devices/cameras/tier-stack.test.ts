@@ -754,7 +754,7 @@ describe("a camera on a host carrying the stack", () => {
     const { shouldRecord, ...recording } = capabilities.recording;
 
     assert.equal(typeof shouldRecord, "function", "the recording option carries the camera's recording switch");
-    assert.deepEqual(recording, { prebuffer: PROTECT_HKSV_PREBUFFER, sensorUUID: sensor.uuid }, "and states the prebuffer for High, buffered, naming no tiers");
+    assert.deepEqual(recording, { prebuffer: PROTECT_HKSV_PREBUFFER }, "and states the prebuffer for High, buffered, naming no tiers");
   });
 
   /* Each option is scoped to the doorbell alone, which its package camera reads through its doorbell's scope, as it reads every option. The package camera views and

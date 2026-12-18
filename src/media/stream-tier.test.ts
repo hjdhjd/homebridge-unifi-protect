@@ -274,7 +274,7 @@ describe("the tier delegate's construction", () => {
     assert.equal(tier.problemSubscribers(host.accessory.UUID), 1, "the problems channel holds the delegate's subscription");
     assert.equal(options.cameraCapabilities.streaming.delegate, delegate, "the stack streams through the delegate");
     assert.deepEqual(options.cameraCapabilities.videoSensors[0]?.tiers.map(({ id }) => id), [ 0, 1, 2 ], "one tier for each channel, ranked by size");
-    assert.deepEqual(options.cameraCapabilities.videoSensors.map(({ uuid }) => uuid), [recording.sensorUUID], "the recording options name the camera's sensor");
+    assert.equal(options.cameraCapabilities.videoSensors.length, 1, "the camera states one video sensor, which it records");
     assert.deepEqual(sensorUses(control), [ { id: 0, keepRunning: true, use: "both" }, { id: 1, recordOnDemand: true, use: "both" },
       { id: 2, recordOnDemand: true, use: "both" } ], "and every tier is viewed and recorded, the timeshifted High kept running and buffered, Medium and Low on demand");
     assert.equal(recording.prebuffer, PROTECT_HKSV_PREBUFFER, "a recording reaches back the stack's prebuffer on a buffered tier");
@@ -2361,7 +2361,6 @@ describe("the tier delegate recording on demand", () => {
       assert.deepEqual(sensorUses(control), [ { id: 0, recordOnDemand: true, use: "both" }, { id: 1, recordOnDemand: true, use: "both" },
         { id: 2, recordOnDemand: true, use: "both" } ], "every tier is viewed and recorded on demand, and no tier is marked to keep running, the served one among them");
       assert.deepEqual([ "mode" in recording, "prebuffer" in recording ], [ false, false ], "and the recording option carries no mode and no prebuffer");
-      assert.deepEqual(capabilities.videoSensors.map(({ uuid }) => uuid), [recording.sensorUUID], "it names the camera's sensor");
 
       const shouldRecord = recording.shouldRecord;
 

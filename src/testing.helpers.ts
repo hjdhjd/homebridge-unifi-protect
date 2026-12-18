@@ -292,8 +292,8 @@ export function cameraControllerOptions(controller: CameraController): Pick<Came
   return { delegate: fields.delegate ?? fields.legacy?.delegate, recording: fields.recording, sensors: fields.sensorOptions };
 }
 
-// The recording a camera controller on the multi-tier camera stack settles from its options as it is constructed, in the field its declaration marks private: each
-// recorded tier's prebuffer by its identifier, 0 for a tier on demand, the served tier and the recorded tiers in the order the recording events name them.
+// The recording of one sensor a camera controller on the multi-tier camera stack settles from its options as it is constructed, in the field its declaration marks
+// private: each recorded tier's prebuffer by its identifier, 0 for a tier on demand, the served tier and the recorded tiers in the order the recording events name them.
 export interface SettledTierRecording {
 
   readonly prebuffers: ReadonlyMap<number, number>;
@@ -302,17 +302,17 @@ export interface SettledTierRecording {
 }
 
 /**
- * The recording a real camera controller on the multi-tier camera stack settled from its options, read from the field HAP-NodeJS keeps it in for the controller's
- * life, which its declaration marks private, as cameraControllerOptions reads a controller's options. The served tier among it is the one HAP-NodeJS serves a hub's
- * recording from, which it settles for itself and exports nowhere.
+ * The recording of the camera's one video sensor a real camera controller on the multi-tier camera stack settled from its options, read from the field HAP-NodeJS
+ * keeps each recorded sensor in for the controller's life, which its declaration marks private, as cameraControllerOptions reads a controller's options. The served
+ * tier among it is the one HAP-NodeJS serves a hub's recording from, which it settles for itself and exports nowhere.
  *
  * @param controller - The camera controller to read.
  *
- * @returns The settled recording, or `undefined` for a controller that records nothing.
+ * @returns The settled recording of the camera's sensor, or `undefined` for a controller that records nothing.
  */
 export function settledTierRecording(controller: CameraController): SettledTierRecording | undefined {
 
-  return (controller as unknown as { readonly bufferRecording?: SettledTierRecording }).bufferRecording;
+  return (controller as unknown as { readonly bufferRecording?: { readonly sensors: readonly SettledTierRecording[] } }).bufferRecording?.sensors[0];
 }
 
 /* A thin facade over unifi-protect's real state store. This double owns no observe, queue, dedup, or reduction mechanics of its own: it constructs the genuine
