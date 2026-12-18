@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## 8.5.3 (2026-12-17)
+  * Improvement: cameras that don't stream natively now offer each resolution once, keeping the list short enough for Apple devices to read in full.
+  * Housekeeping.
+
 ## 8.5.2 (2026-12-12)
   * **Note: once native streaming comes out of beta, it will become the default for HBUP, and I'll be moving to deprecate support for the legacy camera streaming and HKSV implementation...which means that in the near future, HBUP will no longer support HomeKit clients running anything earlier than iOS 27.**
   * **Note: native streaming now requires Homebridge 2.6.0-beta.20 or later.**
